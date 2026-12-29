@@ -1,7 +1,6 @@
 #[path = "terminal_probe.rs"]
 mod probe;
 
-use crate::core::AtomicU64;
 use crate::core::art::CoverTexture;
 use crate::core::types::{CoverMode, GlyphPalette, PlayerView, SourceTab};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
@@ -12,7 +11,7 @@ use std::collections::HashMap;
 use std::f32::consts::TAU;
 use std::io::{self, Write};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 pub use probe::probe;
@@ -83,10 +82,6 @@ impl TerminalCaps {
         self.background
     }
 
-    pub fn unavailable_reason(self) -> &'static str {
-        self.reason
-    }
-
     pub fn effective(self, palette: GlyphPalette) -> GlyphPalette {
         if palette == GlyphPalette::Pixel && self.protocol == GraphicsProtocol::None {
             GlyphPalette::HalfBlock
@@ -100,7 +95,7 @@ impl TerminalCaps {
             GraphicsProtocol::Kitty => "Графика · Kitty".into(),
             GraphicsProtocol::Sixel => "Графика · Sixel".into(),
             GraphicsProtocol::ITerm2 => "Графика · iTerm2".into(),
-            GraphicsProtocol::None => format!("Графика · {}", self.reason),
+            GraphicsProtocol::None => format!("Графика · Pixel · {}", self.reason),
         }
     }
 }
@@ -467,8 +462,6 @@ impl GraphicsManager {
         let cycle = key.cycle();
         if state.cycle != Some(cycle) {
             state.cycle = Some(cycle);
-            state.ready = None;
-            state.pending = None;
             state.frames.clear();
             state.last_submit = None;
             state.retry = None;
@@ -509,6 +502,12 @@ impl GraphicsManager {
             return false;
         };
         let previous = self.active.get(&request.surface);
+        let same_cycle = ready.key.cycle() == cycle;
+        let cover_transition = matches!(request.surface, Surface::Cover | Surface::Compact)
+            && previous.is_some_and(|p| p.rect == request.rect);
+        if ready.key.size != key.size || !(same_cycle || cover_transition) {
+            return false;
+        }
         let id = previous
             .or_else(|| self.wanted.get(&request.surface))
             .map_or_else(
@@ -837,18 +836,12 @@ mod tests {
                 assert!(Arc::ptr_eq(state.ready.as_ref().unwrap(), &first_ready));
                 assert!(jobs.is_empty() && state.pending.is_none());
 
-                manager.begin_frame(context(), false);
-                assert!(!manager.request(PlacementRequest {
+                assert!(manager.request(PlacementRequest {
                     texture_key: 11,
                     ..frame(0.0)
                 }));
                 assert_eq!(jobs.try_recv().unwrap().key.texture, 11);
                 assert!(manager.surfaces[&Surface::Cover].frames.is_empty());
-                assert_eq!(
-                    manager.prepare_output(Vec::new()).unwrap(),
-                    protocol != GraphicsProtocol::Kitty
-                );
-                assert!(manager.active.is_empty());
             }
         }
     }
@@ -979,19 +972,17 @@ mod tests {
             height
         };
         let image = RgbaImage::from_pixel(width, height, image::Rgba([100, 50, 20, 255]));
-        let key = RasterKey {
-            texture: 10,
-            size: (width, height),
-            phase: 0,
-            mode: CoverMode::StaticGlow,
-        };
         manager.surfaces.insert(
             Surface::Cover,
             SurfaceState {
-                cycle: Some(key),
                 ready: Some(Arc::new(Ready {
                     serial: 1,
-                    key,
+                    key: RasterKey {
+                        texture: 10,
+                        size: (width, height),
+                        phase: 0,
+                        mode: CoverMode::StaticGlow,
+                    },
                     data: encode(
                         manager.caps.protocol,
                         image,
@@ -1202,7 +1193,7 @@ mod tests {
         for (palette, name, label) in [
             (GlyphPalette::Ascii, "ASCII", "g:ascii"),
             (GlyphPalette::HalfBlock, "Pixel", "g:pixel"),
-            (GlyphPalette::Pixel, "HD", "g:hd>pixel"),
+            (GlyphPalette::Pixel, "HD", "g:hd"),
         ] {
             app.config.glyph_palette = palette;
             assert_eq!(palette.display_name(), name);
@@ -1211,7 +1202,12 @@ mod tests {
                 label
             );
         }
-        assert!(app.graphics.caps().description().starts_with("Графика · "));
+        assert!(
+            app.graphics
+                .caps()
+                .description()
+                .starts_with("Графика · Pixel · ")
+        );
         app.config = AppConfig::default();
         assert_eq!(app.config.glyph_palette, GlyphPalette::Ascii);
         press(&mut app);
@@ -1243,12 +1239,10 @@ mod tests {
             let data = encode(protocol, image, CoverMode::StaticGlow, [12; 3]).unwrap();
             let elapsed = start.elapsed();
             eprintln!("{protocol:?}: {elapsed:?}, {} bytes", data.len());
-            let budget = if cfg!(debug_assertions) {
-                Duration::from_millis(750)
-            } else {
-                Duration::from_millis(167)
-            };
-            assert!(elapsed < budget, "{protocol:?}: {elapsed:?}");
+            assert!(
+                elapsed < Duration::from_millis(167),
+                "{protocol:?}: {elapsed:?}"
+            );
         }
     }
 }

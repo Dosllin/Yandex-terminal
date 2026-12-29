@@ -2,15 +2,16 @@ use crate::app::App;
 use crate::app::local::{EntryStatus, LocalLocation, LocalRowKey, LocalView};
 use crate::core::types::{SourceTab, format_time_ms};
 use crate::ui::hitboxes::HitAction;
-use crate::ui::icons::{cells, fit_cells};
+use crate::ui::icons::fit_cells;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{List, ListItem, ListState, Paragraph};
+use unicode_width::UnicodeWidthStr;
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
-    if app.active_tab == SourceTab::YouTube {
+    if app.active_tab == SourceTab::Yandex {
         super::ytm_view::draw(frame, app, area);
         return;
     }
@@ -19,7 +20,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         .constraints([
             Constraint::Length(1), // Search + Sort
             Constraint::Length(1), // Thin divider
-            Constraint::Min(3),    // Track / YouTube / Radio list
+            Constraint::Min(3),    // Track / Яндекс / Radio list
         ])
         .split(area);
 
@@ -33,12 +34,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
 
     match app.active_tab {
         SourceTab::Local => draw_local(frame, app, chunks[2]),
-        SourceTab::YouTube => unreachable!(),
+        SourceTab::Yandex => unreachable!(),
         SourceTab::Radio => draw_radio_list(frame, app, chunks[2]),
-        SourceTab::Yandex => super::ym_view::draw_ym_list(frame, app, chunks[2]),
-        SourceTab::SoundCloud => super::sc_view::draw_sc_list(frame, app, chunks[2]),
-        SourceTab::Spotify => super::spotify_view::draw_spotify_list(frame, app, chunks[2]),
-        SourceTab::Vk => super::vk_view::draw_vk_list(frame, app, chunks[2]),
     }
 }
 
@@ -49,14 +46,10 @@ fn draw_search_and_sort(frame: &mut Frame, app: &mut App, area: Rect) {
             app.config.sort_field.label().to_lowercase(),
             app.config.sort_dir.arrow()
         ),
-        SourceTab::YouTube => unreachable!(),
+        SourceTab::Yandex => unreachable!(),
         SourceTab::Radio => "enter: играть · b: ★".to_string(),
-        SourceTab::Yandex => "L: вход · F1-F4 · enter".to_string(),
-        SourceTab::SoundCloud => "L: вход · F1-F3 · enter".to_string(),
-        SourceTab::Spotify => "L: вход · F1-F3 · enter".to_string(),
-        SourceTab::Vk => "L: вход · F1-F3 · enter".to_string(),
     };
-    let right_w = cells(&right_hint).saturating_add(1);
+    let right_w = right_hint.width() as u16 + 1;
 
     let chunks = Layout::default()
         .direction(Direction::Horizontal)
@@ -70,12 +63,8 @@ fn draw_search_and_sort(frame: &mut Frame, app: &mut App, area: Rect) {
 
     let placeholder = match app.active_tab {
         SourceTab::Local => "/ поиск в списке...",
-        SourceTab::YouTube => "/ поиск youtube или ссылка + enter...",
+        SourceTab::Yandex => "/ поиск яндекс или ссылка + enter...",
         SourceTab::Radio => "/ поиск радио (жанр / url) + enter...",
-        SourceTab::Yandex => "/ поиск в Яндекс Музыке + enter...",
-        SourceTab::SoundCloud => "/ поиск SoundCloud или ссылка + enter...",
-        SourceTab::Spotify => "/ поиск Spotify + enter...",
-        SourceTab::Vk => "/ поиск VK Музыки + enter...",
     };
 
     let field = app.search_field();
@@ -100,10 +89,7 @@ fn draw_search_and_sort(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         Line::from(vec![
             Span::styled("/ ", Style::default().fg(Color::Cyan)),
-            Span::styled(
-                crate::core::diagnostics::redact(field.as_str()),
-                Style::default().fg(Color::White),
-            ),
+            Span::styled(field.as_str(), Style::default().fg(Color::White)),
         ])
     };
 
@@ -117,10 +103,7 @@ fn draw_search_and_sort(frame: &mut Frame, app: &mut App, area: Rect) {
 fn draw_local(frame: &mut Frame, app: &mut App, mut area: Rect) {
     const LOCAL_TAB_GAP: u16 = 3;
     let labels = LocalView::ALL.map(|view| format!("F{} {}", view.index() + 1, view.label()));
-    let tabs_width = labels
-        .iter()
-        .map(|label| usize::from(cells(label)))
-        .sum::<usize>()
+    let tabs_width = labels.iter().map(|label| label.width()).sum::<usize>()
         + labels.len().saturating_sub(1) * usize::from(LOCAL_TAB_GAP);
     let wrap = usize::from(area.width) < tabs_width && area.height > 2;
     let mut tabs = take_line(&mut area);
@@ -211,7 +194,7 @@ fn draw_local_link(
     action: Option<HitAction>,
 ) -> u16 {
     let label = truncate_width(label, usize::from(bar.right().saturating_sub(x)));
-    let rect = Rect::new(x, bar.y, cells(&label), bar.height);
+    let rect = Rect::new(x, bar.y, label.width() as u16, bar.height);
     if !rect.is_empty() {
         frame.render_widget(Paragraph::new(label).style(style), rect);
         if let Some(action) = action {
@@ -283,7 +266,7 @@ fn draw_local_list(frame: &mut Frame, app: &mut App, area: Rect) {
                     .unwrap_or_else(|| "--:--".to_string());
                 let badge = t.quality_badge();
                 let right = format!("  {badge}  {dur}");
-                let right_w = usize::from(cells(&right));
+                let right_w = right.width();
                 let left_budget = total_w.saturating_sub(right_w + 2);
                 let label = if row.label.is_empty() {
                     format!("{} — {}", t.artist, t.title)
@@ -291,7 +274,7 @@ fn draw_local_list(frame: &mut Frame, app: &mut App, area: Rect) {
                     row.label.clone()
                 };
                 let truncated = truncate_width(&label, left_budget);
-                let pad = left_budget.saturating_sub(usize::from(cells(&truncated)));
+                let pad = left_budget.saturating_sub(truncated.width());
 
                 let row_style = if is_selected {
                     Style::default()
@@ -416,9 +399,9 @@ fn draw_radio_list(frame: &mut Frame, app: &mut App, area: Rect) {
             } else {
                 format!("  {}  {}", st.codec, st.country)
             };
-            let left_budget = total_w.saturating_sub(usize::from(cells(&right)) + 2);
+            let left_budget = total_w.saturating_sub(right.width() + 2);
             let truncated = truncate_width(&st.name, left_budget);
-            let pad = left_budget.saturating_sub(usize::from(cells(&truncated)));
+            let pad = left_budget.saturating_sub(truncated.width());
 
             let row_style = if is_sel {
                 Style::default()
@@ -460,7 +443,7 @@ fn truncate_width(s: &str, max_w: usize) -> String {
     if max_w == 0 {
         return String::new();
     }
-    if usize::from(cells(s)) <= max_w {
+    if s.width() <= max_w {
         return s.to_string();
     }
     let budget = u16::try_from(max_w - 1).unwrap_or(u16::MAX);

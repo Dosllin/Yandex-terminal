@@ -1,5 +1,5 @@
 use crate::core::audio::{BLOCK_FRAMES, MAX_CHANNELS, PcmBlock};
-use crate::core::stream::http_source::{HttpAudioError, HttpOpenOptions, RangeMediaSource};
+use crate::core::stream::http_source::RangeMediaSource;
 use crate::core::stream::icy::LiveIcySource;
 use crate::core::types::{Playable, SourceCapabilities, SourceFormatInfo, TrackId, TrackSource};
 use audioadapter_buffers::direct::SequentialSliceOfVecs;
@@ -10,7 +10,6 @@ use rubato::{
 };
 use std::collections::VecDeque;
 use std::fs::File;
-use std::path::PathBuf;
 use symphonia::core::codecs::audio::{AudioDecoder, AudioDecoderOptions};
 use symphonia::core::codecs::registry::CodecRegistry;
 use symphonia::core::common::Tier;
@@ -22,46 +21,10 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::units::Time;
 use symphonia_opus::OpusDecoder;
 
-#[cfg(test)]
-mod flac_tests;
-
-#[derive(Debug)]
-pub enum DecodeError {
-    Http(HttpAudioError),
-    Format(String),
-    Other(String),
-}
-
-impl DecodeError {
-    fn from_symphonia(error: SymError, describe: impl FnOnce(SymError) -> String) -> Self {
-        if let SymError::IoError(io) = &error
-            && let Some(error) = HttpAudioError::from_io(io)
-        {
-            return Self::Http(error);
-        }
-        Self::Format(describe(error))
-    }
-}
-
-impl From<String> for DecodeError {
-    fn from(message: String) -> Self {
-        Self::Other(message)
-    }
-}
-
-impl std::fmt::Display for DecodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Http(error) => error.fmt(f),
-            Self::Format(message) | Self::Other(message) => f.write_str(message),
-        }
-    }
-}
-
 pub enum DecodeStep {
     Block(PcmBlock),
     Eof,
-    Error(DecodeError),
+    Error(String),
 }
 
 pub struct TrackDecoder {
@@ -75,12 +38,7 @@ pub struct TrackDecoder {
     duration_ms: Option<u64>,
     seekable: bool,
     is_live: bool,
-    native_flac: bool,
-    local_flac_path: Option<PathBuf>,
-    skip_input_frames: usize,
     source_format: SourceFormatInfo,
-    pub(super) http_open_ms: Option<u128>,
-    pub(super) decode_ms: u128,
 
     // Scratch buffer for interleaved f32 samples from decoded packets
     decode_scratch: Vec<f32>,
@@ -107,37 +65,14 @@ fn build_codec_registry() -> CodecRegistry {
     reg
 }
 
-fn probe_audio(
-    hint: &Hint,
-    source: Box<dyn MediaSource>,
-) -> Result<Box<dyn FormatReader>, SymError> {
-    symphonia::default::get_probe().probe(
-        hint,
-        MediaSourceStream::new(source, Default::default()),
-        FormatOptions::default(),
-        MetadataOptions::default(),
-    )
-}
-
 impl TrackDecoder {
     pub fn open(
         playable: &Playable,
         out_rate: u32,
         out_channels: u16,
         icy_title_tx: Option<Sender<String>>,
-    ) -> Result<Self, DecodeError> {
-        Self::open_with_options(playable, out_rate, out_channels, icy_title_tx, None)
-    }
-
-    pub fn open_with_options(
-        playable: &Playable,
-        out_rate: u32,
-        out_channels: u16,
-        icy_title_tx: Option<Sender<String>>,
-        stream_open: Option<&HttpOpenOptions>,
-    ) -> Result<Self, DecodeError> {
+    ) -> Result<Self, String> {
         let mut hint = Hint::new();
-        let open_started = std::time::Instant::now();
         let (media_src, seekable, is_live, codec_fallback): (
             Box<dyn MediaSource>,
             bool,
@@ -157,14 +92,20 @@ impl TrackDecoder {
                 (Box::new(file), true, false, ext.to_ascii_uppercase())
             }
             TrackSource::HttpVod {
-                url, ext, headers, ..
+                url,
+                ext,
+                headers,
+                backup,
+                recovery,
+                ..
             } => {
-                let src = RangeMediaSource::open(url.clone(), headers.clone(), stream_open)
-                    .map_err(|error| {
-                        DecodeError::Http(
-                            HttpAudioError::from_io(&error).unwrap_or(HttpAudioError::Network),
-                        )
-                    })?;
+                let src = RangeMediaSource::open_stream(
+                    url.clone(),
+                    headers.clone(),
+                    backup.clone(),
+                    *recovery,
+                )
+                .map_err(|e| e.to_string())?;
                 let sk = src.is_seekable();
                 if !ext.is_empty() {
                     hint.with_extension(ext);
@@ -172,10 +113,7 @@ impl TrackDecoder {
                 (Box::new(src), sk, false, ext.to_ascii_uppercase())
             }
             TrackSource::LiveStream { url, .. } => {
-                let cancel = stream_open
-                    .map(|options| options.cancel.clone())
-                    .unwrap_or_default();
-                let src = LiveIcySource::open(url.clone(), icy_title_tx, cancel)?;
+                let src = LiveIcySource::open(url.clone(), icy_title_tx)?;
                 let label = if let Some(ref mime) = src.mime_hint {
                     hint.mime_type(mime);
                     if mime.contains("aac") {
@@ -192,24 +130,24 @@ impl TrackDecoder {
                 };
                 (Box::new(src), false, true, label.to_string())
             }
-            TrackSource::Spotify { uri, .. } => {
-                hint.with_extension("ogg");
-                let src = crate::core::spotify::open_media_source(uri)?;
-                (src, true, false, "VORBIS".to_string())
-            }
         };
 
-        let http_open_ms = (!matches!(playable.source, TrackSource::Local(_)))
-            .then(|| open_started.elapsed().as_millis());
-        let decode_started = std::time::Instant::now();
-        let format = probe_audio(&hint, media_src)
-            .map_err(|error| DecodeError::from_symphonia(error, |e| {
+        let mss = MediaSourceStream::new(media_src, Default::default());
+
+        let format = symphonia::default::get_probe()
+            .probe(
+                &hint,
+                mss,
+                FormatOptions::default(),
+                MetadataOptions::default(),
+            )
+            .map_err(|e| {
                 if !seekable && matches!(codec_fallback.as_str(), "M4A" | "MP4") {
                     format!("Для этого файла {codec_fallback} нужна перемотка. Сервер не поддерживает HTTP Range: {e}")
                 } else {
                     format!("Формат не поддерживается: {e}")
                 }
-            }))?;
+            })?;
 
         let track = format
             .default_track(TrackType::Audio)
@@ -219,14 +157,14 @@ impl TrackDecoder {
                     .iter()
                     .find(|t| t.codec_params.as_ref().and_then(|p| p.audio()).is_some())
             })
-            .ok_or_else(|| DecodeError::Format("Аудиодорожка не найдена".into()))?;
+            .ok_or_else(|| "Аудиодорожка не найдена".to_string())?;
 
         let sym_track_id = track.id;
         let params = track
             .codec_params
             .as_ref()
             .and_then(|p| p.audio())
-            .ok_or_else(|| DecodeError::Format("Нет аудио-параметров кодека".into()))?
+            .ok_or_else(|| "Нет аудио-параметров кодека".to_string())?
             .clone();
 
         let src_rate = params.sample_rate.unwrap_or(44_100);
@@ -249,7 +187,7 @@ impl TrackDecoder {
         let registry = build_codec_registry();
         let decoder = registry
             .make_audio_decoder(&params, &AudioDecoderOptions::default())
-            .map_err(|e| DecodeError::Format(format!("Не удалось создать декодер: {e}")))?;
+            .map_err(|e| format!("Не удалось создать декодер: {e}"))?;
 
         let out_ch = (out_channels as usize).clamp(1, MAX_CHANNELS);
 
@@ -276,11 +214,6 @@ impl TrackDecoder {
             (None, 0, Vec::new(), Vec::new())
         };
 
-        let native_flac = format.format_info().short_name == "flac";
-        let local_flac_path = match &playable.source {
-            TrackSource::Local(path) if native_flac => Some(path.clone()),
-            _ => None,
-        };
         Ok(Self {
             track_id: playable.track_id,
             format,
@@ -292,17 +225,12 @@ impl TrackDecoder {
             duration_ms,
             seekable,
             is_live,
-            native_flac,
-            local_flac_path,
-            skip_input_frames: 0,
             source_format: SourceFormatInfo {
                 codec: codec_fallback,
                 sample_rate: src_rate,
                 channels: src_channels,
                 bit_depth,
             },
-            http_open_ms,
-            decode_ms: decode_started.elapsed().as_millis(),
             decode_scratch: Vec::with_capacity(8192),
             src_queue: VecDeque::with_capacity(8192),
             out_queue: VecDeque::with_capacity(8192),
@@ -329,28 +257,17 @@ impl TrackDecoder {
         &self.source_format
     }
 
-    pub fn seek_ms(&mut self, target_ms: u64) -> Result<u64, DecodeError> {
+    pub fn seek_ms(&mut self, target_ms: u64) -> Result<u64, String> {
         let clamped_ms = match self.duration_ms {
-            Some(dur) => target_ms.min(dur.saturating_sub(if self.native_flac { 1 } else { 50 })),
+            Some(dur) => target_ms.min(dur.saturating_sub(50)),
             None => target_ms,
         };
         let secs = (clamped_ms / 1000) as i64;
         let nanos = ((clamped_ms % 1000) * 1_000_000) as u32;
         let target_time = Time::try_new(secs, nanos)
             .ok_or_else(|| "Некорректная позиция перемотки".to_string())?;
-        // Symphonia 0.6.1 can retain the previous FLAC frame header when a seek
-        // lands on a frame boundary. Start local FLAC seeks with a fresh parser.
-        let mut fresh_format = if let Some(path) = &self.local_flac_path {
-            let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let mut hint = Hint::new();
-            hint.with_extension("flac");
-            Some(probe_audio(&hint, Box::new(file)).map_err(|e| format!("Ошибка перемотки: {e}"))?)
-        } else {
-            None
-        };
-        let seeked = fresh_format
-            .as_mut()
-            .unwrap_or(&mut self.format)
+        let _seeked = self
+            .format
             .seek(
                 SeekMode::Accurate,
                 SeekTo::Time {
@@ -358,10 +275,7 @@ impl TrackDecoder {
                     track_id: Some(self.sym_track_id),
                 },
             )
-            .map_err(|e| DecodeError::from_symphonia(e, |e| format!("Ошибка перемотки: {e}")))?;
-        if let Some(format) = fresh_format {
-            self.format = format;
-        }
+            .map_err(|e| format!("{e}"))?;
 
         self.decoder.reset();
         self.src_queue.clear();
@@ -371,17 +285,22 @@ impl TrackDecoder {
         }
         self.eof_reached = false;
         self.emitted_out_frames = 0;
+
         self.base_ms = clamped_ms;
-        if self.native_flac {
-            // Native FLAC seeks to the start of the packet that covers the requested sample.
-            let actual = seeked.actual_ts.get();
-            let required = seeked.required_ts.get();
-            self.skip_input_frames = required.saturating_sub(actual).max(0) as usize;
-            if actual > required {
-                self.base_ms = (actual as u128 * 1000 / self.src_rate as u128) as u64;
+        Ok(self.base_ms)
+    }
+
+    pub fn buffer_start(&mut self, seconds: usize) -> Result<(), String> {
+        let target = seconds * self.out_rate as usize * self.out_channels;
+        while self.out_queue.len() < target && !self.eof_reached {
+            if self.decode_one_packet()? {
+                self.pump_resampler()
+            } else {
+                self.eof_reached = true;
+                self.flush_resampler();
             }
         }
-        Ok(self.base_ms)
+        Ok(())
     }
 
     pub fn next_block(&mut self, generation: u64) -> DecodeStep {
@@ -436,7 +355,7 @@ impl TrackDecoder {
         DecodeStep::Block(block)
     }
 
-    fn decode_one_packet(&mut self) -> Result<bool, DecodeError> {
+    fn decode_one_packet(&mut self) -> Result<bool, String> {
         loop {
             let packet = match self.format.next_packet() {
                 Ok(Some(p)) => p,
@@ -448,11 +367,7 @@ impl TrackDecoder {
                     self.decoder.reset();
                     continue;
                 }
-                Err(e) => {
-                    return Err(DecodeError::from_symphonia(e, |e| {
-                        format!("Ошибка чтения пакета: {e}")
-                    }));
-                }
+                Err(e) => return Err(format!("Ошибка чтения пакета: {e}")),
             };
 
             if packet.track_id != self.sym_track_id {
@@ -462,7 +377,7 @@ impl TrackDecoder {
             let decoded = match self.decoder.decode(&packet) {
                 Ok(d) => d,
                 Err(SymError::DecodeError(_)) => continue,
-                Err(e) => return Err(DecodeError::Format(format!("Ошибка декодирования: {e}"))),
+                Err(e) => return Err(format!("Ошибка декодирования: {e}")),
             };
 
             let spec = decoded.spec();
@@ -484,9 +399,7 @@ impl TrackDecoder {
                 &mut self.out_queue
             };
 
-            let skip = self.skip_input_frames.min(frames);
-            self.skip_input_frames -= skip;
-            for f in skip..frames {
+            for f in 0..frames {
                 let base = f * in_ch;
                 if self.out_channels == 2 {
                     match in_ch {

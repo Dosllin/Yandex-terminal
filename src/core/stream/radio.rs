@@ -9,7 +9,7 @@ const RADIO_SERVERS: &[&str] = &[
     "https://at1.api.radio-browser.info",
 ];
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct RawStation {
     stationuuid: Option<String>,
     name: Option<String>,
@@ -224,7 +224,7 @@ pub fn search_radio_stations(query: &str) -> Result<Vec<RadioStation>, String> {
     if q.starts_with("http://") || q.starts_with("https://") {
         return Ok(vec![RadioStation {
             uuid: format!("direct:{q}"),
-            name: crate::core::diagnostics::redact(q),
+            name: q.to_string(),
             url_resolved: q.to_string(),
             country: "URL".to_string(),
             codec: "STREAM".to_string(),
@@ -243,8 +243,6 @@ pub fn search_radio_stations(query: &str) -> Result<Vec<RadioStation>, String> {
         .collect();
 
     let agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .middleware(crate::core::proxy::route)
         .timeout_global(Some(Duration::from_secs(8)))
         .user_agent("term-player/0.1 (https://github.com/local/term-player)")
         .build()
@@ -297,7 +295,7 @@ pub fn search_radio_stations(query: &str) -> Result<Vec<RadioStation>, String> {
                 }
             }
             Err(e) => {
-                last_err = crate::core::diagnostics::redact(&e.to_string());
+                last_err = format!("{e}");
             }
         }
     }

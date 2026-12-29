@@ -1,11 +1,9 @@
 use super::App;
 use crate::core::ytm::{
-    cookies::{Browser, CookieJar, from_browser},
-    innertube,
     model::{BrowseTarget, Mutation, YtmItem},
-    oauth::{Credentials, OAuth, UserCode},
-    secrets::{SecretStore, StoredSession},
-    session::{COOKIE_EXPIRED, EditResult, Session},
+    secrets::SecretStore,
+    session::UserCode,
+    session::{EditResult, Session},
 };
 use crate::ui::text_input::TextField;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, unbounded};
@@ -17,8 +15,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccountAction {
     Device,
-    BrowserCookies,
-    CookieFile,
     Logout,
     Save,
 }
@@ -32,15 +28,17 @@ pub enum CollectionAction {
     Remove,
     Like,
     Unlike,
+    Dislike,
+    UndoDislike,
+    LikePlaylist,
+    UnlikePlaylist,
+    PlayNext,
+    PlayLast,
 }
 
 pub enum Dialog {
+    SwitchAccount(Session),
     Edit(Form),
-    ConfirmBrowser {
-        browser: Browser,
-        profile: String,
-        user: u16,
-    },
     Waiting {
         code: Option<UserCode>,
     },
@@ -54,9 +52,6 @@ pub enum Dialog {
 
 #[derive(Clone, Copy)]
 pub enum FormKind {
-    OAuth,
-    Browser,
-    File,
     Create,
 }
 
@@ -87,9 +82,7 @@ impl Form {
 
     pub fn choices(&self) -> &'static [&'static str] {
         match self.kind {
-            FormKind::OAuth => &["Чтение и запись", "Только чтение"],
-            FormKind::Browser => &["Firefox", "Chrome", "Edge", "Vivaldi"],
-            FormKind::File | FormKind::Create => &[],
+            FormKind::Create => &[],
         }
     }
 
@@ -102,18 +95,13 @@ impl Form {
 
     pub fn labels(&self) -> &'static [&'static str] {
         match self.kind {
-            FormKind::OAuth => &["Client ID", "Client secret"],
-            FormKind::Browser => &["Профиль браузера (необязательно)", "Номер аккаунта Google"],
-            FormKind::File => &["Путь к cookies.txt", "Номер аккаунта Google"],
             FormKind::Create => &["Название приватного плейлиста"],
         }
     }
 }
 
 enum Login {
-    OAuth(Credentials, bool),
-    Browser(Browser, String, u16),
-    File(PathBuf, u16),
+    Device,
     Restore(PathBuf),
 }
 
@@ -125,24 +113,13 @@ impl Login {
         tx: &Sender<AccountEvent>,
     ) -> Result<Option<Session>, &'static str> {
         let stored = match self {
-            Self::OAuth(credentials, write_scope) => {
-                let tokens =
-                    OAuth::new(agent).login(&credentials, write_scope, &cancel, |code| {
-                        let _ = tx.send(AccountEvent::Code(code));
-                    })?;
-                StoredSession::OAuth {
-                    credentials,
-                    tokens,
-                }
-            }
-            Self::Browser(browser, profile, user) => {
-                StoredSession::Cookies(from_browser(browser, &profile, user, &cancel)?)
-            }
-            Self::File(path, user) => StoredSession::Cookies(CookieJar::read(&path, user)?),
+            Self::Device => Session::login(&cancel, |code| {
+                let _ = tx.send(AccountEvent::Code(code));
+            })?,
             Self::Restore(dir) => {
                 let Some(stored) = SecretStore::new(&dir)
                     .load()
-                    .map_err(|_| "Не удалось восстановить сессию YouTube")?
+                    .map_err(|_| "Не удалось восстановить сессию Яндекс")?
                 else {
                     return Ok(None);
                 };
@@ -168,6 +145,7 @@ enum AccountEvent {
 
 #[derive(Default)]
 pub struct AccountState {
+    pub(super) ratings: super::ratings::RatingState,
     pub session: Session,
     pub dialog: Option<Dialog>,
     pub status: Option<&'static str>,
@@ -182,6 +160,12 @@ pub struct AccountState {
 impl AccountState {
     pub fn pending(&self) -> bool {
         self.job.is_some()
+    }
+
+    pub(super) fn editing_rating(&self, id: &str) -> bool {
+        matches!(&self.pending_edit,
+            Some(Mutation::Rate {video_id,..} | Mutation::Dislike {video_id,..} |
+                Mutation::PlayingRating {video_id,..}) if video_id == id)
     }
 
     pub fn pending_for(&self, item: &YtmItem) -> bool {
@@ -241,40 +225,14 @@ impl App {
         if action == AccountAction::Save {
             self.config.ytm_save_session = !self.config.ytm_save_session;
             self.persist_config();
-            if self.config_save_error.is_some() {
-                self.config.ytm_save_session = !self.config.ytm_save_session;
-                self.ytm.account.status = Some("Не удалось сохранить настройку сессии");
-                return;
-            }
             self.save_ytm_session();
             return;
         }
         if self.ytm.account.pending() {
             return;
         }
-        let form = match action {
-            AccountAction::Device => {
-                if let Some(StoredSession::OAuth {
-                    credentials,
-                    tokens,
-                }) = self.ytm.account.session.stored()
-                {
-                    let mut form = Form::new(
-                        FormKind::OAuth,
-                        &[&credentials.client_id, &credentials.client_secret],
-                    );
-                    form.choice = usize::from(!tokens.writable());
-                    form
-                } else {
-                    Form::new(FormKind::OAuth, &["", ""])
-                }
-            }
-            AccountAction::BrowserCookies => Form::new(FormKind::Browser, &["", "0"]),
-            AccountAction::CookieFile => Form::new(FormKind::File, &["", "0"]),
-            _ => return,
-        };
         self.ytm.account.status = None;
-        self.ytm.account.dialog = Some(Dialog::Edit(form));
+        self.start_ytm_login(Login::Device, true);
         self.hitboxes.invalidate();
     }
 
@@ -319,10 +277,10 @@ impl App {
         let (tx, rx) = unbounded();
         if std::thread::Builder::new()
             .name("ytm-account".into())
-            .spawn(move || job(innertube::agent(), tx))
+            .spawn(move || job(ureq::Agent::new_with_defaults(), tx))
             .is_err()
         {
-            self.ytm.account.status = Some("Не удалось запустить запрос YouTube");
+            self.ytm.account.status = Some("Не удалось запустить запрос Яндекс");
             return false;
         }
         self.ytm.account.status = None;
@@ -331,14 +289,19 @@ impl App {
         true
     }
 
+    fn finish_ytm_login(&mut self, session: Session) {
+        self.replace_ytm_session(session);
+        self.ytm.account.status = Some("Аккаунт подключён");
+        self.save_ytm_session();
+        self.set_status("Аккаунт подключён · F3 Моя музыка · F4 Любимое");
+    }
+
     fn replace_ytm_session(&mut self, session: Session) {
+        self.save_profile(true);
         let was_signed_in = matches!(self.ytm.account.session, Session::SignedIn(_));
         self.ytm.account.session.cancel();
         self.ytm.account.session = session;
-        self.cancel_ytm_download();
-        if let Some(batch) = &self.playlists.batch {
-            batch.cancel();
-        }
+        self.ytm.account.ratings = Default::default();
         self.ytm.account.uncertain.clear();
         self.ytm.account.pending_edit = None;
         self.ytm.account.dialog = None;
@@ -359,6 +322,10 @@ impl App {
     }
 
     pub fn cancel_ytm_dialog(&mut self) {
+        if let Some(Dialog::SwitchAccount(session)) = &self.ytm.account.dialog {
+            session.cancel();
+            self.set_status("Смена аккаунта отменена");
+        }
         if matches!(self.ytm.account.dialog, Some(Dialog::Waiting { .. }))
             && let Some(cancel) = self.ytm.account.login_cancel.take()
         {
@@ -377,6 +344,36 @@ impl App {
         self.hitboxes.invalidate();
     }
 
+    pub fn action_item(&self) -> Option<YtmItem> {
+        if self.showing_ytm() && self.view_mode == super::PlayerView::Split {
+            return self.ytm.selected().cloned();
+        }
+        if let crate::core::queue::QueueSource::Ytm(item) = &self.queue.current()?.source {
+            return Some(YtmItem::Track {
+                video_id: item.id.clone(),
+                item: item.clone(),
+                radio: None,
+                occurrence: None,
+            });
+        }
+        None
+    }
+
+    pub fn action_playlist(&self) -> Option<BrowseTarget> {
+        if !self.showing_ytm() || self.view_mode != super::PlayerView::Split {
+            return None;
+        }
+        let target = match self.ytm.selected() {
+            Some(YtmItem::Collection { target, .. }) => target,
+            _ => &self.ytm.current.target,
+        };
+        matches!(
+            target,
+            BrowseTarget::Playlist(_) | BrowseTarget::DataPlaylist(_)
+        )
+        .then(|| target.clone())
+    }
+
     pub fn ytm_collection_action(&mut self, action: CollectionAction) {
         self.cancel_ytm_dialog();
         match action {
@@ -384,7 +381,26 @@ impl App {
             CollectionAction::Likes => return self.ytm_section(BrowseTarget::Likes),
             _ => {}
         }
+        if matches!(
+            action,
+            CollectionAction::PlayNext | CollectionAction::PlayLast
+        ) {
+            self.enqueue_selected(action == CollectionAction::PlayNext);
+            return;
+        }
         if self.ytm.account.pending() || !self.ytm.account.session.writable() {
+            return;
+        }
+        if matches!(
+            action,
+            CollectionAction::LikePlaylist | CollectionAction::UnlikePlaylist
+        ) {
+            if let Some(playlist) = self.action_playlist() {
+                self.start_ytm_edit(Mutation::PlaylistLike {
+                    playlist,
+                    liked: action == CollectionAction::LikePlaylist,
+                });
+            }
             return;
         }
         if action == CollectionAction::Create {
@@ -395,7 +411,7 @@ impl App {
             video_id,
             occurrence,
             ..
-        }) = self.ytm.selected().cloned()
+        }) = self.action_item()
         else {
             self.set_status("Выбери трек");
             return;
@@ -419,6 +435,12 @@ impl App {
                     self.set_status("Открой плейлист с редактируемыми записями");
                 }
             }
+            CollectionAction::Dislike | CollectionAction::UndoDislike => {
+                self.start_ytm_edit(Mutation::Dislike {
+                    video_id,
+                    disliked: action == CollectionAction::Dislike,
+                });
+            }
             CollectionAction::Like | CollectionAction::Unlike => {
                 self.start_ytm_edit(Mutation::Rate {
                     video_id,
@@ -431,6 +453,7 @@ impl App {
 
     pub fn submit_ytm_dialog(&mut self) {
         match self.ytm.account.dialog.take() {
+            Some(Dialog::SwitchAccount(session)) => self.finish_ytm_login(session),
             Some(Dialog::Choose {
                 video_id,
                 lists,
@@ -447,18 +470,6 @@ impl App {
                     app.ytm.account.dialog = Some(Dialog::Edit(form));
                 };
                 match form.kind {
-                    FormKind::OAuth if !field(0).is_empty() && !field(1).is_empty() => self
-                        .start_ytm_login(
-                            Login::OAuth(
-                                Credentials {
-                                    client_id: field(0).into(),
-                                    client_secret: field(1).into(),
-                                },
-                                form.choice == 0,
-                            ),
-                            true,
-                        ),
-                    FormKind::OAuth => invalid(self, form, "Введи Client ID и Client secret"),
                     FormKind::Create
                         if !field(0).is_empty()
                             && field(0).chars().count() <= 150
@@ -469,27 +480,6 @@ impl App {
                     FormKind::Create => {
                         invalid(self, form, "Введи название до 150 символов, без < и >")
                     }
-                    FormKind::File | FormKind::Browser => {
-                        let Ok(user) = field(1).parse::<u16>() else {
-                            return invalid(self, form, "Укажи номер аккаунта, по умолчанию 0");
-                        };
-                        if matches!(form.kind, FormKind::Browser) {
-                            self.ytm.account.dialog = Some(Dialog::ConfirmBrowser {
-                                browser: Browser::ALL[form.choice],
-                                profile: field(0).into(),
-                                user,
-                            });
-                        } else {
-                            let path = form.fields[0].path_on_submit();
-                            if path.is_empty() {
-                                return invalid(self, form, "Укажи путь к cookies.txt");
-                            }
-                            self.start_ytm_login(
-                                Login::File(crate::config::expand_user_path(path), user),
-                                true,
-                            );
-                        }
-                    }
                 }
             }
             other => self.ytm.account.dialog = other,
@@ -497,19 +487,7 @@ impl App {
         self.hitboxes.invalidate();
     }
 
-    pub fn confirm_browser_import(&mut self) {
-        if matches!(self.ytm.account.dialog, Some(Dialog::ConfirmBrowser { .. }))
-            && let Some(Dialog::ConfirmBrowser {
-                browser,
-                profile,
-                user,
-            }) = self.ytm.account.dialog.take()
-        {
-            self.start_ytm_login(Login::Browser(browser, profile, user), true);
-        }
-    }
-
-    fn start_ytm_edit(&mut self, action: Mutation) {
+    pub(super) fn start_ytm_edit(&mut self, action: Mutation) {
         let session = self.ytm.account.session.clone();
         let previous = self
             .ytm
@@ -528,20 +506,12 @@ impl App {
     }
 
     pub(super) fn handle_ytm_account(&mut self) {
-        if self.ytm.account.session.cookies_expired() {
-            let search = match &self.ytm.current.target {
-                BrowseTarget::Search(query) => Some(query.clone()),
-                _ => None,
-            };
-            self.replace_ytm_session(Session::Guest);
-            self.ytm.account.status = Some(COOKIE_EXPIRED);
-            if let Some(query) = search {
-                self.show_expired_ytm_search(query);
-            }
-            self.set_status(COOKIE_EXPIRED);
-        }
-        if self.ytm.account.session.take_secret_update() {
-            self.save_ytm_session();
+        if let Some(Dialog::Waiting { code: Some(code) }) = &self.ytm.account.dialog
+            && code.issued.elapsed().as_secs() >= code.expires.clamp(5, 300).saturating_sub(2)
+        {
+            self.cancel_ytm_dialog();
+            self.ytm_account_action(AccountAction::Device);
+            return;
         }
         loop {
             let Some((generation, rx)) = &self.ytm.account.job else {
@@ -575,10 +545,13 @@ impl App {
                     self.ytm.account.dialog = None;
                     match result {
                         Ok(Some(session)) => {
-                            self.replace_ytm_session(session);
-                            self.ytm.account.status = self.ytm.account.session.connection_status();
-                            self.ytm.account.session.take_secret_update();
-                            self.save_ytm_session();
+                            if matches!((&self.ytm.account.session,&session),
+                                (Session::SignedIn(old),Session::SignedIn(new)) if old.uid!=new.uid)
+                            {
+                                self.ytm.account.dialog = Some(Dialog::SwitchAccount(session));
+                            } else {
+                                self.finish_ytm_login(session);
+                            }
                         }
                         Ok(None) => {}
                         Err(message) => {
@@ -594,19 +567,49 @@ impl App {
                         selected: 0,
                     });
                 }
-                AccountEvent::Lists(_, _) => {
+                AccountEvent::Lists(_, Ok(_)) => {
+                    self.set_status("Сначала создай свой плейлист через F5")
+                }
+                AccountEvent::Lists(_, Err(_)) => {
                     self.set_status("Не удалось выбрать плейлист. Проверь библиотеку")
                 }
                 AccountEvent::Edited(action, result) => {
+                    if matches!(
+                        action,
+                        Mutation::Rate { .. }
+                            | Mutation::Dislike { .. }
+                            | Mutation::PlayingRating { .. }
+                    ) {
+                        // A timeout can occur after the server has applied a write.
+                        // Refetch both lists, also discarding any older read in flight.
+                        self.ytm.account.ratings = Default::default();
+                    }
                     self.ytm.account.uncertain.retain(|(old, _)| old != &action);
                     let message = match result {
                         EditResult::Confirmed => {
                             self.refresh_ytm_after_edit(&action);
-                            "Изменение подтверждено"
+                            match action {
+                                Mutation::Add { .. } => "Трек добавлен в плейлист",
+                                Mutation::Rate { liked: true, .. } => {
+                                    "Трек добавлен в «Мне нравится»"
+                                }
+                                Mutation::Rate { liked: false, .. } => "Лайк снят",
+                                Mutation::Dislike { disliked: true, .. } => "Поставлен дизлайк",
+                                Mutation::Dislike {
+                                    disliked: false, ..
+                                } => "Дизлайк снят",
+                                Mutation::PlaylistLike { liked: true, .. } => {
+                                    "Плейлист добавлен в коллекцию"
+                                }
+                                Mutation::PlaylistLike { liked: false, .. } => {
+                                    "Лайк плейлиста снят"
+                                }
+                                _ => "Изменение подтверждено",
+                            }
                         }
                         EditResult::Uncertain(before) => {
                             self.ytm.account.uncertain.push((action, before));
-                            "Ответ не подтверждён. Повтор проверит коллекцию без записи"
+                            "Яндекс не подтвердил изменение. Проверь коллекцию перед повтором"
                         }
                         EditResult::Failed(status) => {
                             self.set_status(status.message().unwrap_or("Изменение не выполнено"));
@@ -647,6 +650,56 @@ mod tests {
     }
 
     #[test]
+    fn account_change_needs_confirmation_even_when_names_match() {
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        let account = |id: &str| {
+            let mut session = Session::fixture_account("Профиль");
+            let Session::SignedIn(a) = &mut session else {
+                unreachable!()
+            };
+            Arc::get_mut(a).unwrap().uid = id.into();
+            session
+        };
+        let first = account("110001");
+        app.replace_ytm_session(first.clone());
+        for confirm in [false, true] {
+            let second = account("220002");
+            let (tx, rx) = bounded(1);
+            app.ytm.account.job = Some((app.ytm.session_generation, rx));
+            tx.send(AccountEvent::Connected(Ok(Some(second.clone()))))
+                .ok()
+                .unwrap();
+            app.handle_ytm_account();
+            assert!(matches!(
+                app.ytm.account.dialog,
+                Some(Dialog::SwitchAccount(_))
+            ));
+            assert!(first.active());
+            assert_eq!(
+                app.ytm.account.session.profile_label(),
+                "ID …0001 · Профиль"
+            );
+            if confirm {
+                app.submit_ytm_dialog();
+                assert!(!first.active());
+                assert!(second.active());
+                assert_eq!(
+                    app.ytm.account.session.profile_label(),
+                    "ID …0002 · Профиль"
+                );
+            } else {
+                app.cancel_ytm_dialog();
+                assert!(first.active());
+                assert!(!second.active());
+                assert_eq!(
+                    app.ytm.account.session.profile_label(),
+                    "ID …0001 · Профиль"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn logout_rejects_old_account_pages_and_mix_continuations_across_two_logins() {
         let (mut app, _, _) = App::for_test(AppConfig::default());
         let (catalog, requests) = bounded(12);
@@ -655,15 +708,15 @@ mod tests {
         app.catalog_tx = catalog;
         app.resolve_tx = resolver;
         app.prefetch_tx = prefetch;
-        app.active_tab = SourceTab::YouTube;
+        app.active_tab = SourceTab::Yandex;
 
-        let alice = Session::fixture_cookies("Alice");
+        let alice = Session::fixture_account("Alice");
         app.replace_ytm_session(alice.clone());
         let old_home = requests.try_recv().unwrap();
         app.ytm_play_wave();
         let initial_mix = requests.try_recv().unwrap();
         assert_eq!(initial_mix.key.target, BrowseTarget::Wave);
-        assert!(initial_mix.session.cookies().is_some());
+        assert!(initial_mix.session.signed_in());
         app.handle_catalog(CatalogResponse {
             key: initial_mix.key,
             result: Ok(page(&["SampleID001", "SampleID002"], Some("alice-next"))),
@@ -677,9 +730,9 @@ mod tests {
         assert!(!alice.active());
         assert!(app.queue.track_ids().is_empty());
         let guest_home = requests.try_recv().unwrap();
-        assert!(guest_home.session.cookies().is_none());
+        assert!(guest_home.session.guest());
 
-        app.replace_ytm_session(Session::fixture_cookies("Bob"));
+        app.replace_ytm_session(Session::fixture_account("Bob"));
         let new_home = requests.try_recv().unwrap();
         assert!(old_home.key.session_generation < guest_home.key.session_generation);
         assert!(guest_home.key.session_generation < new_home.key.session_generation);

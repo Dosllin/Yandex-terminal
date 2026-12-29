@@ -19,6 +19,32 @@ const EDGE: Color = Color::Rgb(56, 64, 82);
 const PLACEHOLDER: Color = Color::Rgb(31, 37, 51);
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
+    let [tabs, area] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(area);
+    let library = app.in_music_library();
+    let settings = app.ytm.current.target == BrowseTarget::WaveSettings;
+    let mut x = tabs.x;
+    for (label, action, active) in [
+        (" F1 Главная ", HitAction::YtmHome, !library && !settings),
+        (" F3 Моя музыка ", HitAction::YtmLibrary, library),
+        (" W Настроить волну ", HitAction::WaveSettings, settings),
+        (" A К артисту ", HitAction::Artist(false), false),
+        #[cfg(windows)]
+        (" X Визуализации ", HitAction::Show, false),
+    ] {
+        let w = cells(label);
+        if x + w > tabs.right() || tabs.is_empty() {
+            break;
+        }
+        draw_action(
+            frame,
+            app,
+            Rect::new(x, tabs.y, w, 1),
+            label,
+            action,
+            active,
+        );
+        x += w;
+    }
     let home = app.ytm.current.target == BrowseTarget::Home;
     let back = !home && app.ytm.can_go_back();
     let moods = !home && !app.ytm.moods().is_empty();
@@ -26,15 +52,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         .ytm
         .playback_error
         .as_deref()
-        .or(app
-            .ytm_audio_waiting()
-            .then_some("Жду ответа аудиосервера YouTube…"))
-        .or(app.ytm_download_status())
-        .or(app.ytm.helper_error.as_deref())
-        .or(app.ytm.helper_installing.then_some("Установка yt-dlp…"))
         .or(app.ytm.account.pending().then_some("Запрос аккаунта…"))
         .or(app.ytm.pagination_status.message())
-        .or(app.status_msg.as_ref().map(|(message, _)| message.as_str()));
+        .or(app.status_msg.as_ref().map(|(message, _)| message.as_str()))
+        .or(Some(if app.ytm.account.session.guest() {
+            "F6 Войти в Яндекс · / Поиск"
+        } else {
+            "F4 Лайки · F7 Волна · M По треку · Shift+A Артист в плеере · +/- Звук"
+        }));
     let [search, hero, page, mood_row, grid, footer] = Layout::vertical([
         Constraint::Length(3),
         Constraint::Length(if home { 3 } else { 0 }),
@@ -57,7 +82,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     if search.right().saturating_sub(search_rect.right()) >= 15 && search.height >= 2 {
         let rect = Rect::new(search.right() - 15, search.y + 1, 15, 1);
         frame.render_widget(
-            Paragraph::new("F5 Коллекции").style(Style::new().fg(ACCENT)),
+            Paragraph::new("F5 Действия").style(Style::new().fg(ACCENT)),
             rect,
         );
         app.hitboxes.add(rect, HitAction::YtmCollections);
@@ -68,7 +93,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         if back {
             let rect = Rect::new(page.x, page.y, 9, page.height).intersection(page);
             frame.render_widget(
-                Paragraph::new("← Назад").style(Style::new().fg(ACCENT)),
+                Paragraph::new("Esc Назад").style(Style::new().fg(ACCENT)),
                 rect,
             );
             app.hitboxes.add(rect, HitAction::YtmBack);
@@ -90,39 +115,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
             page.width.saturating_sub(10),
             page.height,
         );
-        frame.render_widget(
-            Paragraph::new(crate::core::diagnostics::redact(title)).style(Style::new().fg(DIM)),
-            rect,
-        );
+        frame.render_widget(Paragraph::new(title).style(Style::new().fg(DIM)), rect);
     }
     if moods {
         draw_moods(frame, app, mood_row);
     }
     if let Some(message) = app.ytm.current.status.message() {
-        let message = if matches!(app.ytm.current.target, BrowseTarget::Search(_))
-            && app.ytm.current.status == crate::core::ytm::model::YtmShelfStatus::RateLimited
-        {
-            "Поиск ограничен YouTube. Попробуй позже"
-        } else {
-            message
-        };
-        let status_row = Rect::new(grid.x, grid.y, grid.width, grid.height.min(1));
         frame.render_widget(
             Paragraph::new(message)
                 .centered()
                 .style(Style::new().fg(DIM)),
-            status_row,
+            grid,
         );
-        if grid.height >= 2 && app.can_retry_ytm_search_as_guest() {
-            let rect = centered(Rect::new(grid.x, grid.y + 1, grid.width, 1), 40);
-            frame.render_widget(
-                Paragraph::new("F6 · Повторить поиск как гость")
-                    .centered()
-                    .style(Style::new().fg(ACCENT)),
-                rect,
-            );
-            app.hitboxes.add(rect, HitAction::YtmGuestSearch);
-        }
         app.ytm.thumbnails.visible(&[], &[], false);
     } else if app.ytm.current.target.needs_account()
         && matches!(
@@ -142,9 +146,48 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         );
         app.hitboxes.add(link, HitAction::YtmOpenSettings);
         app.ytm.thumbnails.visible(&[], &[], false);
-    } else {
+    } else if !library_notice(frame, app, grid) {
         draw_grid(frame, app, grid);
     }
+}
+
+/// Shares the same diagnosis and sign-in action across list, tiles and classic.
+pub(super) fn library_notice(frame: &mut Frame, app: &mut App, area: Rect) -> bool {
+    let p = &app.ytm.current;
+    if !app.ytm.account.session.signed_in()
+        || !matches!(p.status, crate::core::ytm::model::YtmShelfStatus::Ready)
+    {
+        return false;
+    }
+    if p.target != BrowseTarget::Likes || p.grid_len() != 0 {
+        return false;
+    }
+    app.ytm.thumbnails.visible(&[], &[], false);
+    let account = app.ytm.account.session.profile_label();
+    for (i, (s, action)) in [
+        ("В этом профиле нет любимых треков", None),
+        (account.as_str(), None),
+        ("F4  Обновить список", Some(HitAction::Likes)),
+        (
+            "F6  Выбрать другой аккаунт Яндекса",
+            Some(HitAction::YtmLogin),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let y = area.y + i as u16 + u16::from(area.height >= 6);
+        if y >= area.bottom() {
+            break;
+        }
+        let rect = Rect::new(area.x, y, area.width, 1);
+        let style = Style::new().fg(if action.is_some() { ACCENT } else { DIM });
+        frame.render_widget(Paragraph::new(fit_cells(s, area.width)).style(style), rect);
+        if let Some(hit) = action {
+            app.hitboxes.add(rect, hit)
+        }
+    }
+    true
 }
 
 fn centered(area: Rect, width: u16) -> Rect {
@@ -157,7 +200,7 @@ fn centered(area: Rect, width: u16) -> Rect {
     )
 }
 
-fn draw_search(frame: &mut Frame, app: &mut App, area: Rect) {
+pub(super) fn draw_search(frame: &mut Frame, app: &mut App, area: Rect) {
     let search = &app.ytm.search;
     let text = if app.search_focused {
         let (before, after) = search.visible_parts(area.width.saturating_sub(6));
@@ -168,12 +211,16 @@ fn draw_search(frame: &mut Frame, app: &mut App, area: Rect) {
             Span::raw(after),
         ])
     } else if search.as_str().is_empty() {
-        Line::styled(" / поиск…", Style::new().fg(DIM))
+        Line::styled(
+            if app.in_music_library() {
+                " / поиск… сначала в любимых"
+            } else {
+                " / поиск…   @исполнитель"
+            },
+            Style::new().fg(DIM),
+        )
     } else {
-        Line::from(format!(
-            " / {}",
-            crate::core::diagnostics::redact(search.as_str())
-        ))
+        Line::from(format!(" / {}", search.as_str()))
     };
     let border = if app.search_focused { ACCENT } else { EDGE };
     frame.render_widget(
@@ -195,7 +242,7 @@ fn draw_wave(frame: &mut Frame, app: &mut App, area: Rect) {
     app.hitboxes.add(area, HitAction::YtmWave);
 }
 
-fn draw_moods(frame: &mut Frame, app: &mut App, area: Rect) {
+pub(super) fn draw_moods(frame: &mut Frame, app: &mut App, area: Rect) {
     if area.height == 0 || area.width < 8 {
         return;
     }
@@ -269,16 +316,18 @@ fn draw_action(
     app.hitboxes.add(rect, action);
 }
 
-fn draw_grid(frame: &mut Frame, app: &mut App, area: Rect) {
+pub(super) fn draw_grid(frame: &mut Frame, app: &mut App, area: Rect) {
     let large = area.width >= 100 && area.height >= 21;
     let side = if large { LARGE_SIDE } else { SMALL_SIDE };
     let columns = (area.width / 15).clamp(1, 5);
     let slot = (area.width / columns).min(24);
-    let show_art = area.height >= 6 && slot > side;
+    let show_art =
+        app.ytm.current.target != BrowseTarget::WaveSettings && area.height >= 6 && slot > side;
     let cover_height = if show_art { side / 2 } else { 0 };
     let card_height = cover_height + 2;
-    let stride = card_height + u16::from(show_art);
-    let rows = area.height.saturating_add(u16::from(show_art)) / stride;
+    let gap = u16::from(show_art && area.height > card_height * 2);
+    let stride = card_height + gap;
+    let rows = area.height.saturating_add(gap) / stride;
     let grid = centered(area, slot * columns);
     let columns = usize::from(columns);
     let current = &mut app.ytm.current;
@@ -287,6 +336,14 @@ fn draw_grid(frame: &mut Frame, app: &mut App, area: Rect) {
     let selected_row = current.grid_index() / columns;
     let rows = usize::from(rows);
     current.grid_columns = columns;
+    if count == 0 && !area.is_empty() {
+        frame.render_widget(
+            Paragraph::new("Здесь пока нет треков · Esc назад")
+                .centered()
+                .style(Style::new().fg(DIM)),
+            area,
+        );
+    }
     if rows == 0 || count == 0 {
         app.ytm.thumbnails.visible(&[], &[], false);
         return;
@@ -355,16 +412,50 @@ fn draw_grid(frame: &mut Frame, app: &mut App, area: Rect) {
                     angle: 0.0,
                 })
             });
+        let blocks = art.filter(|_| !ready).map(|art| &art.half_blocks);
+        let converted = blocks
+            .filter(|_| {
+                app.studio.opts.neon
+                    && app.config.glyph_palette == crate::core::types::GlyphPalette::Ascii
+            })
+            .map(|b| {
+                let mut ascii = AsciiFrame {
+                    width: b.width,
+                    height: b.height,
+                    cells: b.cells.clone(),
+                };
+                super::neon::ascii_thumbnail(&mut ascii);
+                ascii
+            });
         draw_card(
             frame,
             item,
             rect,
             cover,
-            art.filter(|_| !ready).map(|art| &art.half_blocks),
+            converted.as_ref().or(blocks),
             selected,
             ready,
             app.ytm.account.pending_for(item),
         );
+        if let YtmItem::Collection {
+            target: BrowseTarget::WaveOption { group, seed },
+            title,
+            ..
+        } = item
+            && app.config.wave_options.get(group) == Some(seed)
+        {
+            let label = format!("✓ {title}");
+            frame.render_widget(
+                Paragraph::new(fit_cells(&label, rect.width))
+                    .centered()
+                    .style(
+                        Style::new()
+                            .fg(if selected { ACCENT } else { Color::Green })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                Rect::new(rect.x, rect.y, rect.width, 1),
+            );
+        }
         app.hitboxes.add(rect, HitAction::YtmCard(shelf, card));
     }
 }
@@ -382,6 +473,57 @@ fn draw_card(
     if !ready && !cover.is_empty() {
         if let Some(art) = art {
             frame.render_widget(AsciiFrameWidget { frame: art }, cover);
+        } else if let YtmItem::Collection { target, .. } = item
+            && matches!(
+                target,
+                BrowseTarget::Likes
+                    | BrowseTarget::Explore
+                    | BrowseTarget::World
+                    | BrowseTarget::Library
+                    | BrowseTarget::WaveSettings
+            )
+        {
+            let (pattern, color) = match target {
+                BrowseTarget::Likes => (
+                    ["0110110", "1111111", "0111110", "0011100", "0001000"],
+                    ACCENT,
+                ),
+                BrowseTarget::Explore | BrowseTarget::World => (
+                    ["0000001", "0000101", "0010101", "1010101", "1010101"],
+                    Color::Rgb(255, 196, 95),
+                ),
+                _ => (
+                    ["0011111", "0010001", "0010001", "0110011", "1100110"],
+                    Color::Rgb(178, 154, 246),
+                ),
+            };
+            frame.render_widget(Block::default().style(Style::new().bg(PLACEHOLDER)), cover);
+            let scale = ((cover.width / 14).min(cover.height / 5)).max(1);
+            if cover.width >= 14 && cover.height >= 5 {
+                let x = cover.x + (cover.width - 14 * scale) / 2;
+                let y = cover.y + (cover.height - 5 * scale) / 2;
+                for (r, line) in pattern.iter().enumerate() {
+                    for (i, bit) in line.bytes().enumerate() {
+                        if bit == b'1' {
+                            let pixel = Rect::new(
+                                x + i as u16 * 2 * scale,
+                                y + r as u16 * scale,
+                                2 * scale,
+                                scale,
+                            );
+                            frame.render_widget(
+                                Block::default().style(Style::new().bg(color)),
+                                pixel,
+                            );
+                        }
+                    }
+                }
+            } else {
+                frame.render_widget(
+                    Paragraph::new("♪").centered().style(Style::new().fg(color)),
+                    cover,
+                );
+            }
         } else {
             let glyph = if matches!(item, YtmItem::Track { .. }) {
                 "♪"
@@ -477,64 +619,28 @@ mod tests {
     }
 
     #[test]
-    fn source_tabs_and_playlist_shortcut_have_separate_click_targets() {
-        for width in [24, 56, 65, 80, 100] {
-            let (mut app, _, _) = App::for_test(AppConfig::default());
-            let mut terminal = Terminal::new(TestBackend::new(width, 24)).unwrap();
-            let screen = draw(&mut terminal, &mut app);
-            if width >= 80 {
-                assert!(screen.contains("4 яндекс"));
-                assert!(screen.contains("5 soundcloud"));
-                assert!(screen.contains("6 spotify"));
-                assert!(screen.contains("7 vk"));
-            }
-            for tab in [
-                SourceTab::Yandex,
-                SourceTab::SoundCloud,
-                SourceTab::Spotify,
-                SourceTab::Vk,
-            ] {
-                click(&mut app, HitAction::Tab(tab));
-                assert_eq!(app.active_tab, tab, "width {width}");
-                draw(&mut terminal, &mut app);
-            }
-            click(
-                &mut app,
-                HitAction::Playlists(crate::ui::playlists::Action::Toggle),
-            );
-            assert!(app.playlists.screen.is_some());
-        }
-    }
-
-    #[test]
     fn source_tabs_stay_in_place_and_home_renders_centered_controls_and_cover_grid() {
         for (width, height) in [(80, 24), (120, 36)] {
             let (mut app, _, _) = App::for_test(AppConfig::default());
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             let tabs = |app: &App| {
-                [SourceTab::Local, SourceTab::YouTube, SourceTab::Radio]
+                [SourceTab::Local, SourceTab::Yandex, SourceTab::Radio]
                     .map(|tab| app.hitboxes.target(&HitAction::Tab(tab)).unwrap().rect)
             };
             draw(&mut terminal, &mut app);
             let split_tabs = tabs(&app);
-            let expected = if width >= 82 {
+            assert_eq!(
+                split_tabs,
                 [
                     Rect::new(0, 0, 11, 1),
-                    Rect::new(14, 0, 9, 1),
-                    Rect::new(26, 0, 7, 1),
+                    Rect::new(14, 0, 8, 1),
+                    Rect::new(26, 0, 7, 1)
                 ]
-            } else {
-                [
-                    Rect::new(0, 0, 11, 1),
-                    Rect::new(12, 0, 9, 1),
-                    Rect::new(22, 0, 7, 1),
-                ]
-            };
-            assert_eq!(split_tabs, expected);
+            );
             click(&mut app, HitAction::Tab(SourceTab::Radio));
             draw(&mut terminal, &mut app);
             assert_eq!(tabs(&app), split_tabs);
-            click(&mut app, HitAction::Tab(SourceTab::YouTube));
+            click(&mut app, HitAction::Tab(SourceTab::Yandex));
 
             app.ytm.current.status = YtmShelfStatus::Ready;
             app.ytm.current.page = YtmPage {
@@ -567,7 +673,7 @@ mod tests {
             );
             for label in [
                 "1 локальные",
-                "2 youtube",
+                "2 яндекс",
                 "3 радио",
                 "поиск…",
                 "▶ Моя волна",
@@ -593,7 +699,7 @@ mod tests {
                 LARGE_SIDE / 2
             };
             assert_eq!(first.height, cover_h + 2);
-            assert!(second_row.y > first.bottom());
+            assert!(second_row.y >= first.bottom());
             let cover = centered(
                 Rect {
                     height: cover_h,
@@ -613,22 +719,20 @@ mod tests {
             assert!(second_row.bottom() < height - 2);
 
             event(&mut app, KeyCode::Enter);
-            assert!(app.queue.is_mix);
-            assert_eq!(
-                app.queue.current().unwrap().track_id,
-                crate::core::queue::ytm_track_id("SampleID000")
-            );
+            assert!(app.queue.current().is_none());
+            assert!(app.status_msg.as_ref().unwrap().0.contains("F6"));
+            let before = app.config.volume;
             event(&mut app, KeyCode::Down);
+            assert_eq!(app.config.volume, before);
+            assert!(!app.ytm.current.wave_focused);
+            assert_eq!(app.ytm.current.card(), 0);
             event(&mut app, KeyCode::Right);
             event(&mut app, KeyCode::Down);
             assert_eq!(app.ytm.current.card(), 6);
+            assert_eq!(app.config.volume, before);
             draw(&mut terminal, &mut app);
             click(&mut app, HitAction::YtmWave);
-            assert_eq!(
-                app.queue.current().unwrap().track_id,
-                crate::core::queue::ytm_track_id("SampleID006")
-            );
-            assert!(app.queue.is_mix);
+            assert!(app.status_msg.is_some());
             assert!(app.ytm.current.wave_focused);
 
             event(&mut app, KeyCode::Tab);
@@ -641,13 +745,10 @@ mod tests {
             draw(&mut terminal, &mut app);
             assert!(
                 app.hitboxes
-                    .target(&HitAction::Tab(SourceTab::YouTube))
+                    .target(&HitAction::Tab(SourceTab::Yandex))
                     .is_none()
             );
             event(&mut app, KeyCode::Char('2'));
-            assert!(!app.showing_ytm());
-            assert_eq!(app.view_mode, PlayerView::CoverLyrics);
-            event(&mut app, KeyCode::Esc);
             assert!(app.showing_ytm());
             assert_eq!(app.ytm.current.card(), 6);
             draw(&mut terminal, &mut app);

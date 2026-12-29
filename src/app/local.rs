@@ -4,19 +4,18 @@ use crate::core::library::index::{
 };
 use crate::core::library::playlists::{self, EntryId, EntrySource, PlaylistEntry};
 use crate::core::library::{
-    LibraryEvent, ScanUpdate, inspect_file, is_supported_audio, real_directory, regular_file,
-    sanitize_text, search_fold, sort_tracks, spawn_library_scan, stable_track_id,
+    LibraryEvent, ScanUpdate, inspect_file, real_directory, regular_file, sanitize_text,
+    search_fold, sort_tracks, spawn_library_scan, stable_track_id,
 };
 use crate::core::types::{SourceTab, TrackId, TrackMeta, TrackSource};
 use crate::ui::text_input::TextField;
 use crossbeam_channel::bounded;
-use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum LocalView {
     #[default]
     Tracks,
@@ -126,23 +125,11 @@ pub struct LocalState {
     imported: Vec<PlaylistEntry>,
     external_tracks: HashMap<TrackId, TrackMeta>,
     scan_ids: HashSet<TrackId>,
-    watch_roots: Vec<PathBuf>,
-    watcher: Option<crate::core::library::watch::Watcher>,
-    watch_pending: bool,
-    recent_downloads: HashSet<TrackId>,
-    pub(super) generation: u64,
+    generation: u64,
     pub(super) cache_path: Option<PathBuf>,
-    pub(super) download_dir: Option<PathBuf>,
 }
 
 impl LocalState {
-    pub(super) fn new(view: LocalView) -> Self {
-        Self {
-            view,
-            ..Self::default()
-        }
-    }
-
     pub fn location(&self) -> Option<&LocalLocation> {
         self.navigation.last().map(|frame| &frame.location)
     }
@@ -167,95 +154,23 @@ impl LocalState {
 }
 
 impl App {
-    fn scan_roots(&self) -> Vec<PathBuf> {
-        let mut roots = self.roots.clone();
-        if let Some(downloads) = &self.local.download_dir
-            && real_directory(downloads)
-        {
-            roots.push(downloads.clone());
-            return crate::core::library::index::deduplicate_roots(roots);
-        }
-        roots
-    }
-
-    pub(super) fn index_download(&mut self, path: &Path) -> bool {
-        if !is_supported_audio(path) {
-            return false;
-        }
-        let path = self
-            .scan_roots()
-            .iter()
-            .filter_map(|root| {
-                let canonical = root.canonicalize().ok()?;
-                let relative = path.strip_prefix(&canonical).ok()?;
-                Some((relative.components().count(), root.join(relative)))
-            })
-            .min_by_key(|(depth, _)| *depth)
-            .map_or_else(|| path.to_path_buf(), |(_, path)| path);
-        let Some(mut track) = inspect_file(&path, &HashMap::new()) else {
-            return false;
-        };
-        if let Some(previous) = self.tracks_by_id.get(&track.id) {
-            track.first_seen_secs = previous.first_seen_secs;
-        }
-        self.local.recent_downloads.insert(track.id);
-        self.tracks_by_id.insert(track.id, track);
-        true
-    }
-
-    pub(super) fn reset_local_library(&mut self) {
-        self.tracks_by_id
-            .retain(|id, _| self.local.recent_downloads.contains(id));
-        self.local.directories.clear();
-        self.local.playlist_files.clear();
-        self.local.navigation.clear();
-        self.local.imported.clear();
-        self.local_rows.clear();
-        self.selected_idx = 0;
-        self.list_scroll = 0;
-    }
-
-    pub(super) fn poll_library_watch(&mut self) {
-        if let Some(watcher) = &self.local.watcher {
-            self.local.watch_pending |= watcher.changes.try_recv().is_ok();
-        }
-        if self.local.watch_pending && !self.scanning {
-            self.local.watch_pending = false;
-            self.start_library_scan();
-        }
-    }
-
     pub(super) fn start_library_scan(&mut self) {
         self.scan_cancel.store(true, Ordering::Relaxed);
         self.scan_cancel = Arc::new(AtomicBool::new(false));
         self.local.generation += 1;
         self.local.scan_ids.clear();
+        self.local.directories.clear();
+        self.local.playlist_files.clear();
+        self.local.navigation.clear();
+        self.local.imported.clear();
         self.scanned_count = 0;
-        let roots = self.scan_roots();
-        if self.local.watch_roots != roots {
-            self.local.watch_pending = false;
-            self.local.watch_roots.clone_from(&roots);
-            self.local.watcher = if roots.is_empty() || self.local.cache_path.is_none() {
-                None
-            } else {
-                match crate::core::library::watch::Watcher::spawn(roots.clone()) {
-                    Ok(watcher) => Some(watcher),
-                    Err(error) => {
-                        self.set_status(format!(
-                            "Не удалось включить наблюдение за библиотекой · {error}"
-                        ));
-                        None
-                    }
-                }
-            };
-        }
-        self.scanning = !roots.is_empty();
+        self.scanning = !self.roots.is_empty();
         self.reindex_library();
         if self.scanning {
             let (tx, rx) = bounded(128);
             self.library_rx = rx;
             if let Err(error) = spawn_library_scan(
-                roots,
+                self.roots.clone(),
                 self.local.generation,
                 self.local.cache_path.clone(),
                 tx,
@@ -273,9 +188,8 @@ impl App {
         }
         match event.update {
             ScanUpdate::CacheLoaded(tracks) => {
-                for track in tracks {
-                    self.tracks_by_id.entry(track.id).or_insert(track);
-                }
+                self.tracks_by_id
+                    .extend(tracks.into_iter().map(|track| (track.id, track)));
             }
             ScanUpdate::Batch(batch) => {
                 for track in batch.tracks {
@@ -288,11 +202,8 @@ impl App {
             }
             ScanUpdate::Finished { errors, cacheable } => {
                 self.tracks_by_id.retain(|id, track| {
-                    (self.local.scan_ids.contains(id) || self.local.recent_downloads.contains(id))
+                    self.local.scan_ids.contains(id)
                         && matches!(&track.source, TrackSource::Local(path) if regular_file(path))
-                });
-                self.local.recent_downloads.retain(|id| {
-                    self.tracks_by_id.contains_key(id) && !self.local.scan_ids.contains(id)
                 });
                 self.local.directories.retain(|path| real_directory(path));
                 self.local.playlist_files.retain(|path| regular_file(path));
@@ -315,21 +226,6 @@ impl App {
     }
 
     pub(super) fn reindex_library(&mut self) {
-        let mut roots = self.scan_roots();
-        let outside_downloads: BTreeSet<_> = self
-            .local
-            .recent_downloads
-            .iter()
-            .filter_map(|id| {
-                let TrackSource::Local(path) = &self.tracks_by_id.get(id)?.source else {
-                    return None;
-                };
-                (!roots.iter().any(|root| path.starts_with(root)))
-                    .then(|| path.parent().map(Path::to_path_buf))
-                    .flatten()
-            })
-            .collect();
-        roots.extend(outside_downloads);
         self.all_tracks = self.tracks_by_id.values().cloned().collect();
         sort_tracks(
             &mut self.all_tracks,
@@ -337,12 +233,12 @@ impl App {
             self.config.sort_dir,
         );
         self.local.index = LibraryIndex::build(
-            &roots,
+            &self.roots,
             &self.local.directories,
             &self.local.playlist_files,
             &self.all_tracks,
         );
-        let unique = deduplicated_track_ids(&roots, &self.all_tracks);
+        let unique = deduplicated_track_ids(&self.roots, &self.all_tracks);
         self.all_tracks.retain(|track| unique.contains(&track.id));
         self.rebuild_library_view();
     }
@@ -350,8 +246,6 @@ impl App {
     pub fn switch_local_view(&mut self, view: LocalView) {
         if view != self.local.view {
             self.local.view = view;
-            self.config.local_view = view;
-            self.persist_config();
             self.local.navigation.clear();
             self.local.imported.clear();
             self.reset_local_selection();
@@ -675,121 +569,6 @@ mod tests {
     use crate::config::AppConfig;
     use crate::core::library::{ScanBatch, tests::TestLibrary};
     use std::fs;
-
-    fn finish_download(app: &mut App, path: &Path, already_present: bool, generation: u64) {
-        use crate::core::stream::youtube::{DownloadedFile, StreamResult};
-        let (results, receiver) = bounded(1);
-        app.stream_res_rx = receiver;
-        results
-            .send(StreamResult::YtDownload {
-                generation,
-                job: 1,
-                result: Ok(DownloadedFile {
-                    path: path.canonicalize().unwrap(),
-                    already_present,
-                    cover_missing: false,
-                }),
-            })
-            .unwrap();
-        app.tick(0.0);
-    }
-
-    #[test]
-    fn finished_youtube_download_refreshes_the_library_without_leaving_the_current_folder() {
-        let fixture = TestLibrary::new();
-        let existing = fixture.track("Mix/Existing.mp3");
-        let (mut app, _, _) = App::for_test(AppConfig::default());
-        app.roots = vec![fixture.0.clone()];
-        app.tracks_by_id.insert(existing.id, existing.clone());
-        app.reindex_library();
-        app.switch_local_view(LocalView::Folders);
-        app.enter_local(LocalLocation::Folder(fixture.0.join("Mix")));
-
-        app.switch_tab(SourceTab::YouTube);
-        let downloaded = fixture.track("Downloaded.m4a");
-        let also_downloaded = fixture.track("Also downloaded.webm");
-        for (generation, track) in [
-            (app.ytm.session_generation, &downloaded),
-            (app.ytm.session_generation - 1, &also_downloaded),
-        ] {
-            let TrackSource::Local(path) = &track.source else {
-                unreachable!()
-            };
-            finish_download(&mut app, path, false, generation);
-        }
-        assert_eq!(app.active_tab, SourceTab::YouTube);
-        assert!(!app.scanning);
-        app.switch_tab(SourceTab::Local);
-
-        assert_eq!(app.local.depth(), 1);
-        assert_eq!(app.visible_ids, [existing.id]);
-        app.go_up_local();
-        assert!(app.visible_ids.contains(&downloaded.id));
-        assert!(app.visible_ids.contains(&also_downloaded.id));
-    }
-
-    #[test]
-    fn download_joins_sorted_filtered_library_without_changing_playback_or_selection() {
-        use crate::core::types::{SortDir, SortField, TransportState};
-        let fixture = TestLibrary::new();
-        let config = AppConfig::default();
-        let (mut app, audio, _) = App::for_test(config);
-        app.config.sort_field = SortField::Title;
-        app.config.sort_dir = SortDir::Desc;
-        app.roots = vec![fixture.0.clone()];
-        let existing = fixture.track("Mix Alpha.mp3");
-        let selected = fixture.track("Mix Beta.mp3");
-        app.tracks_by_id
-            .extend([&existing, &selected].map(|track| (track.id, track.clone())));
-        app.local.search_mut().set("mix");
-        app.reindex_library();
-        app.play_selected();
-        let _ = audio.try_recv().unwrap();
-        app.audio.set_test_state(TransportState::Playing);
-        let queue = app.queue.track_ids();
-        let download = fixture.file("Mix Gamma.m4a", b"");
-        let generation = app.ytm.session_generation;
-        finish_download(&mut app, &download, false, generation);
-        assert_eq!(app.active_tab, SourceTab::Local);
-        assert_eq!(
-            app.visible_ids,
-            [stable_track_id(&download), selected.id, existing.id]
-        );
-        assert_eq!(app.local.search().as_str(), "mix");
-        assert_eq!(app.visible_ids[app.selected_idx], selected.id);
-        assert_eq!(app.queue.track_ids(), queue);
-        assert_eq!(app.snapshot.state, TransportState::Playing);
-        assert!(audio.try_recv().is_err());
-    }
-
-    #[test]
-    fn unscanned_library_keeps_downloads_from_other_folders_after_a_scan_finishes() {
-        let fixture = TestLibrary::new();
-        let (mut app, _, _) = App::for_test(AppConfig::default());
-        let download = fixture.file("new-download-folder/Existing.m4a", b"");
-        let generation = app.ytm.session_generation;
-        finish_download(&mut app, &download, true, generation);
-        let id = app.visible_ids[0];
-        assert!(app.local_track(id).is_some());
-        let selected_folder = fixture.0.join("local-folder");
-        fs::create_dir(&selected_folder).unwrap();
-        app.set_library_folder(selected_folder);
-        while app.scanning {
-            let event = app
-                .library_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .expect("library scan should finish");
-            assert!(app.apply_library_event(event));
-            app.reindex_library();
-        }
-        assert_eq!(app.visible_ids, [id]);
-        app.switch_local_view(LocalView::Folders);
-        assert!(app.local_rows.iter().any(|row| matches!(
-            &row.key,
-            LocalRowKey::Open(LocalLocation::Folder(path))
-                if path.file_name().is_some_and(|name| name == "new-download-folder")
-        )));
-    }
 
     #[test]
     fn all_tracks_deduplication_does_not_hide_folder_playlist_copies() {

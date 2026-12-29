@@ -1,31 +1,15 @@
-use crate::core::sc::model::ScTrackItem;
-use crate::core::spotify::SpTrack;
 use crate::core::types::{RepeatMode, RequestId, TrackId, TrackMeta, YtTrackItem};
-use crate::core::vk::model::VkTrackItem;
-use crate::core::ym::model::YmTrackItem;
 use crate::core::ytm::model::{BrowseTarget, Continuation};
 use rand::seq::SliceRandom;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueueEntryId(u64);
 
-impl QueueEntryId {
-    pub fn media_track_id(self) -> String {
-        format!("/org/mpris/MediaPlayer2/Track/{}", self.0)
-    }
-}
-
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum QueueSource {
     Local,
-    ImportedLocal(Arc<TrackMeta>),
     Ytm(YtTrackItem),
-    Yandex(YmTrackItem),
-    SoundCloud(ScTrackItem),
-    Spotify(SpTrack),
-    Vk(VkTrackItem),
     Radio(Box<TrackMeta>),
 }
 
@@ -34,6 +18,8 @@ pub struct QueueEntry {
     pub id: QueueEntryId,
     pub track_id: TrackId,
     pub source: QueueSource,
+    pub personal_wave: bool,
+    pub suggested: bool,
     original_slot: usize,
 }
 
@@ -85,11 +71,86 @@ impl QueueState {
                 track_id,
                 source,
                 original_slot: self.entries.len(),
+                personal_wave: false,
+                suggested: false,
             });
         }
     }
 
-    #[cfg(test)]
+    pub fn mark_auto(&mut self, n: usize) {
+        for e in self.entries.iter_mut().rev().take(n) {
+            e.suggested = true
+        }
+    }
+    pub fn restore_flags(&mut self, rows: &[crate::fusion::Record]) {
+        for (e, r) in self.entries.iter_mut().zip(rows) {
+            e.personal_wave = r.wave;
+            e.suggested = r.suggested
+        }
+    }
+    pub fn mark_wave_tail(&mut self, count: usize) {
+        for entry in self.entries.iter_mut().rev().take(count) {
+            entry.personal_wave = true;
+        }
+    }
+
+    pub fn enqueue(&mut self, track_id: TrackId, source: QueueSource, next: bool) {
+        let insertion = if next {
+            self.position.map_or(0, |i| i + 1)
+        } else {
+            let from = self.position.map_or(0, |p| p + 1);
+            self.entries
+                .iter()
+                .enumerate()
+                .skip(from)
+                .find(|(_, e)| e.suggested)
+                .map_or(self.entries.len(), |(i, _)| i)
+        };
+        let original_slot = if next {
+            self.current()
+                .map_or(0, |current| current.original_slot + 1)
+        } else {
+            self.entries.len()
+        };
+        for entry in &mut self.entries {
+            if entry.original_slot >= original_slot {
+                entry.original_slot += 1;
+            }
+        }
+        self.last_id += 1;
+        self.entries.insert(
+            insertion,
+            QueueEntry {
+                id: QueueEntryId(self.last_id),
+                track_id,
+                source,
+                original_slot,
+                personal_wave: false,
+                suggested: false,
+            },
+        );
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn edit(&mut self, from: usize, to: Option<usize>) {
+        if from >= self.len() {
+            return;
+        }
+        let id = self.current().map(|e| e.id);
+        let moved = self.entries.remove(from);
+        if let Some(to) = to {
+            self.entries.insert(to.min(self.len()), moved);
+        }
+        self.position = id
+            .and_then(|id| self.entries.iter().position(|e| e.id == id))
+            .or_else(|| self.len().checked_sub(1).map(|last| last.min(from)));
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            e.original_slot = i
+        }
+        self.revision += 1;
+    }
     pub fn position(&self) -> Option<usize> {
         self.position
     }
@@ -118,7 +179,7 @@ impl QueueState {
 
     pub fn next(&self, repeat: RepeatMode, eof: bool) -> Option<usize> {
         let current = self.position?;
-        if matches!(self.current()?.source, QueueSource::Radio(_)) {
+        if eof && matches!(self.current()?.source, QueueSource::Radio(_)) {
             return None;
         }
         if eof && repeat == RepeatMode::One {
@@ -184,6 +245,24 @@ pub fn ytm_track_id(video_id: &str) -> TrackId {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn add_next_and_append_preserve_current_and_duplicate_entries() {
+        let mut q = QueueState::default();
+        q.replace(
+            vec![(1, QueueSource::Local), (2, QueueSource::Local)],
+            0,
+            false,
+        );
+        let current = q.current().unwrap().id;
+        q.enqueue(3, QueueSource::Local, false);
+        q.enqueue(3, QueueSource::Local, true);
+        assert_eq!(q.current().unwrap().id, current);
+        assert_eq!(q.track_ids(), vec![1, 3, 2, 3]);
+        assert_ne!(q.entry(1).unwrap().id, q.entry(3).unwrap().id);
+        q.reshuffle(false);
+        assert_eq!(q.track_ids(), vec![1, 3, 2, 3]);
+    }
 
     #[test]
     fn duplicate_occurrences_repeat_and_wrap_by_queue_identity() {

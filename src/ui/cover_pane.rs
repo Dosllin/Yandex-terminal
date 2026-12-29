@@ -14,11 +14,9 @@ use ratatui::widgets::Paragraph;
 
 #[derive(Debug)]
 pub struct CoverLayout {
-    pub area: Rect,
     pub cover: Rect,
     pub towers: Rect,
     pub perimeter: Option<SquarePerimeter>,
-    pub ring: bool,
 }
 
 impl CoverLayout {
@@ -140,11 +138,9 @@ impl SquarePerimeter {
 
 fn cover_layout(area: Rect, visualizer: VisualizerMode) -> CoverLayout {
     let mut result = CoverLayout {
-        area,
         cover: area,
         towers: Rect::ZERO,
         perimeter: None,
-        ring: false,
     };
     match visualizer {
         VisualizerMode::Perimeter if area.height.min(area.width / 2) >= 10 => {
@@ -162,24 +158,14 @@ fn cover_layout(area: Rect, visualizer: VisualizerMode) -> CoverLayout {
             result.cover = cover;
             result.perimeter = Some(SquarePerimeter { cover, depth });
         }
-        VisualizerMode::Ring if area.height.min(area.width / 2) >= 10 => {
-            let side = area.height.min(area.width / 2);
-            let depth = (side / 5).clamp(2, 5).min((side - 8) / 2);
-            let height = side - 2 * depth;
-            let width = height * 2;
-            result.cover = Rect::new(
-                area.x + (area.width - width) / 2,
-                area.y + (area.height - height) / 2,
-                width,
-                height,
-            );
-            result.ring = true;
+        VisualizerMode::Retro | VisualizerMode::Scope | VisualizerMode::Mirror => {
+            let height = (area.height / 3)
+                .clamp(3, 14)
+                .min(area.height.saturating_sub(4));
+            result.cover.height -= height;
+            result.towers = Rect::new(area.x, result.cover.bottom(), area.width, height);
         }
-        VisualizerMode::Bars
-        | VisualizerMode::Perimeter
-        | VisualizerMode::Scope
-        | VisualizerMode::Vectorscope
-        | VisualizerMode::Ring => {
+        VisualizerMode::Bars | VisualizerMode::Perimeter => {
             let height = (area.height / 4).clamp(1, 10).min(area.height);
             result.cover.height -= height;
             result.towers = Rect::new(area.x, result.cover.bottom(), area.width, height);
@@ -211,53 +197,33 @@ pub fn layout_for(app: &App, area: Rect) -> CoverLayout {
 }
 
 pub fn draw_layout(frame: &mut Frame, app: &mut App, placement: CoverLayout) {
-    let palette = app.graphics.caps().effective(app.requested_palette());
+    let palette = app.graphics.caps().effective(app.config.glyph_palette);
     let native = app.graphics.enabled();
     let cover = placement.cover;
     let mode = app.config.cover_mode;
-    let analysis = app.analyzer.frame().clone();
+    let ready =
+        cover.width >= 6 && cover.height >= 4 && request_cover(app, cover, Surface::Cover, mode);
+    let analysis = app.analyzer.frame();
     let (accent1, accent2) = app.cover.accent_rgb();
-    let scope_palette = crate::ui::scope::Palette { accent1, accent2 };
-
-    if mode == CoverMode::Cassette {
-        let (title, artist) = app
-            .current_track()
-            .map(|t| (t.title.clone(), t.artist.clone()))
-            .unwrap_or_default();
-        crate::ui::scope::draw_cassette(
-            frame.buffer_mut(),
-            cover,
-            app.cover.angle,
+    let orbit = (!native
+        && app.config.cover_mode == CoverMode::Disc
+        && app.config.visualizer_mode == VisualizerMode::Perimeter)
+        .then_some(&analysis.bands);
+    if !ready && cover.width >= 6 && cover.height >= 4 {
+        app.cover.render(
+            cover.width.into(),
+            cover.height.into(),
+            app.config.cover_mode,
+            palette,
             analysis.bass,
-            &title,
-            &artist,
-            accent1,
-            accent2,
+            orbit,
         );
-    } else {
-        let ready = cover.width >= 6
-            && cover.height >= 4
-            && request_cover(app, cover, Surface::Cover, mode);
-        let orbit = (!native
-            && app.config.cover_mode == CoverMode::Disc
-            && app.config.visualizer_mode == VisualizerMode::Perimeter)
-            .then_some(&analysis.bands);
-        if !ready && cover.width >= 6 && cover.height >= 4 {
-            app.cover.render(
-                cover.width.into(),
-                cover.height.into(),
-                app.config.cover_mode,
-                palette,
-                analysis.bass,
-                orbit,
-            );
-            frame.render_widget(
-                AsciiFrameWidget {
-                    frame: &app.cover.frame,
-                },
-                cover,
-            );
-        }
+        frame.render_widget(
+            AsciiFrameWidget {
+                frame: &app.cover.frame,
+            },
+            cover,
+        );
     }
 
     if let Some(perimeter) = placement.perimeter {
@@ -267,43 +233,124 @@ pub fn draw_layout(frame: &mut Frame, app: &mut App, placement: CoverLayout) {
         }
     }
 
-    if placement.ring {
-        crate::ui::scope::draw_ring(
-            &mut app.scope_glow,
-            frame.buffer_mut(),
-            placement.area,
-            cover,
-            mode == CoverMode::Disc,
-            &analysis,
-            &scope_palette,
+    if !placement.towers.is_empty() {
+        let visualizer = app.config.visualizer_mode;
+        if matches!(
+            visualizer,
+            VisualizerMode::Retro | VisualizerMode::Mirror | VisualizerMode::Scope
+        ) {
+            draw_retro(frame.buffer_mut(), placement.towers, visualizer, analysis);
+            return;
+        }
+        frame.render_widget(
+            FullscreenTowersWidget {
+                analysis,
+                accent1,
+                accent2,
+            },
+            placement.towers,
         );
     }
+}
 
-    if !placement.towers.is_empty() {
-        match app.config.visualizer_mode {
-            VisualizerMode::Scope => crate::ui::scope::draw_scope(
-                &mut app.scope_glow,
-                frame.buffer_mut(),
-                placement.towers,
-                &analysis,
-                &scope_palette,
-            ),
-            VisualizerMode::Vectorscope => crate::ui::scope::draw_vectorscope(
-                &mut app.scope_glow,
-                frame.buffer_mut(),
-                placement.towers,
-                &analysis,
-                &scope_palette,
-            ),
-            _ => {
-                frame.render_widget(
-                    FullscreenTowersWidget {
-                        analysis: &analysis,
-                        accent1,
-                        accent2,
-                    },
-                    placement.towers,
-                );
+fn draw_retro(
+    buffer: &mut Buffer,
+    area: Rect,
+    mode: VisualizerMode,
+    audio: &crate::core::fft::AnalysisFrame,
+) {
+    if area.is_empty() {
+        return;
+    }
+    let width = usize::from(area.width);
+    let height = usize::from(area.height);
+    if mode == VisualizerMode::Scope {
+        // Each braille cell spans 2 columns and 4 rows of the PCM envelope.
+        let mut dots = vec![0u8; width * height];
+        let rows = (height * 4 - 1) as f32;
+        let y = |v: f32| ((1.0 - (v * 1.4).clamp(-1.0, 1.0)) * 0.5 * rows).round() as usize;
+        let mut last = None;
+        for x in 0..width * 2 {
+            let from = x * audio.wave.len() / (width * 2);
+            let until = ((x + 1) * audio.wave.len() / (width * 2)).max(from + 1);
+            let (lo, hi) = audio.wave[from..until]
+                .iter()
+                .fold((1.0f32, -1.0f32), |(lo, hi), &(a, b)| {
+                    (lo.min(a), hi.max(b))
+                });
+            let mid = y((lo + hi) * 0.5);
+            let prior = last.unwrap_or(mid);
+            for row in y(hi).min(prior)..=y(lo).max(prior) {
+                let bit = [[0, 1, 2, 6], [3, 4, 5, 7]][x % 2][row % 4];
+                dots[row / 4 * width + x / 2] |= 1 << bit;
+            }
+            last = Some(mid);
+        }
+        for (i, bits) in dots.into_iter().enumerate() {
+            if bits != 0
+                && let Some(cell) = buffer.cell_mut(Position::new(
+                    area.x + (i % width) as u16,
+                    area.y + (i / width) as u16,
+                ))
+            {
+                cell.set_char(char::from_u32(0x2800 + u32::from(bits)).unwrap())
+                    .set_fg(Color::Rgb(82, 255, 177));
+            }
+        }
+        return;
+    }
+    let mirror = mode == VisualizerMode::Mirror;
+    let bars = (width / 2).clamp(1, NUM_BANDS);
+    for b in 0..bars {
+        let start = b * NUM_BANDS / bars;
+        let end = (b + 1) * NUM_BANDS / bars;
+        let max = |data: &[f32]| {
+            data[start..end]
+                .iter()
+                .copied()
+                .fold(0.0, f32::max)
+                .clamp(0.0, 1.0)
+        };
+        let level = max(&audio.bands).sqrt();
+        let peak = max(&audio.peaks).sqrt();
+        let x0 = b * width / bars;
+        let x1 = ((b + 1) * width / bars).saturating_sub(1).max(x0 + 1);
+        for row in 0..height {
+            let frac = if mirror {
+                (2 * row + 1).abs_diff(height) as f32 / height as f32
+            } else {
+                (height - 1 - row) as f32 / height as f32
+            };
+            let cap = !mirror
+                && peak > 0.0
+                && height - 1 - row == (peak * (height - 1) as f32).round() as usize;
+            if level <= frac && !cap {
+                continue;
+            }
+            let color = if cap {
+                Color::White
+            } else if mirror {
+                Color::Rgb(80 + (160.0 * frac) as u8, 205 - (125.0 * frac) as u8, 255)
+            } else if frac >= 0.78 {
+                Color::Rgb(255, 66, 74)
+            } else if frac >= 0.53 {
+                Color::Rgb(255, 205, 64)
+            } else {
+                Color::Rgb(88, 232, 99)
+            };
+            for x in x0..x1 {
+                if let Some(cell) =
+                    buffer.cell_mut(Position::new(area.x + x as u16, area.y + row as u16))
+                {
+                    cell.set_char(if cap {
+                        '▔'
+                    } else if mirror {
+                        '█'
+                    } else {
+                        '▬'
+                    })
+                    .set_fg(color);
+                }
             }
         }
     }
@@ -317,17 +364,7 @@ pub fn mode_buttons(app: &App, view: String) -> Vec<(String, HitAction)> {
             HitAction::CoverMode,
         ),
         (
-            if app.hd_fallback().is_some() {
-                format!(
-                    "g:hd>{}",
-                    app.graphics
-                        .caps()
-                        .effective(app.requested_palette())
-                        .label()
-                )
-            } else {
-                format!("g:{}", app.config.glyph_palette.label())
-            },
+            format!("g:{}", app.config.glyph_palette.label()),
             HitAction::GlyphMode,
         ),
         (
@@ -439,6 +476,26 @@ mod tests {
     use crate::core::types::{GlyphPalette, PlayerView};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+
+    #[test]
+    fn retro_visualizers_draw_live_audio_at_narrow_and_wide_sizes() {
+        let mut signal = crate::core::fft::AnalysisFrame::default();
+        signal.bands.fill(0.7);
+        signal.peaks.fill(0.9);
+        signal.wave.fill((-0.3, 0.3));
+        for mode in [
+            VisualizerMode::Retro,
+            VisualizerMode::Mirror,
+            VisualizerMode::Scope,
+        ] {
+            for width in [1, 12, 80, 160] {
+                let area = Rect::new(0, 0, width, 5);
+                let mut buf = Buffer::empty(area);
+                draw_retro(&mut buf, area, mode, &signal);
+                assert!(buf.content().iter().any(|cell| cell.symbol() != " "));
+            }
+        }
+    }
 
     #[test]
     fn bars_reserve_a_separate_pane_and_off_releases_it() {

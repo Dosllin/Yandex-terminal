@@ -1,13 +1,23 @@
 mod app;
-mod cache;
 mod config;
 mod core;
+mod device;
+mod discord;
+mod fusion;
+mod media;
+mod plus;
+mod remote;
+#[cfg(any(windows, test))]
+mod scenes;
+mod studio;
 mod ui;
+mod updates;
+#[cfg(windows)]
+mod windows_media;
 
 use app::App;
 use crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -15,8 +25,6 @@ use crossterm::terminal::{
 use crossterm::{cursor::Show, execute};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::widgets::Paragraph;
-use std::ffi::OsString;
 use std::io;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -25,8 +33,6 @@ use ui::terminal_graphics::{GraphicsProtocol, probe};
 #[derive(Default)]
 struct TerminalSession {
     protocol: GraphicsProtocol,
-    enhanced_input: bool,
-    enhanced_keyboard: bool,
 }
 
 impl Drop for TerminalSession {
@@ -35,142 +41,47 @@ impl Drop for TerminalSession {
         if std::thread::panicking() {
             let _ = ui::terminal_graphics::erase_all(self.protocol, &mut stdout);
         }
-        if self.enhanced_input {
-            let _ = execute!(stdout, DisableBracketedPaste, DisableMouseCapture);
-        }
-        if self.enhanced_keyboard {
-            let _ = execute!(stdout, PopKeyboardEnhancementFlags);
-        }
-        let _ = execute!(stdout, LeaveAlternateScreen, Show);
+        let _ = execute!(
+            stdout,
+            DisableBracketedPaste,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            Show
+        );
         let _ = disable_raw_mode();
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum Action {
-    Play {
-        paths: Vec<PathBuf>,
-        compatibility: bool,
-    },
-    Help,
-    Version,
-    CacheInfo,
-    ClearCache,
-}
-
-fn parse_args(args: impl IntoIterator<Item = OsString>) -> Action {
-    let args: Vec<_> = args.into_iter().collect();
-    if let [argument] = args.as_slice() {
-        match argument.to_str() {
-            Some("--version") => return Action::Version,
-            Some("--help") => return Action::Help,
-            Some("--cache-info") => return Action::CacheInfo,
-            Some("--clear-cache") => return Action::ClearCache,
-            _ => {}
-        }
-    }
-    let mut paths = Vec::new();
-    let mut compatibility = false;
-    let mut positional = false;
-    for arg in args {
-        if !positional {
-            match arg.to_str() {
-                Some("--") => {
-                    positional = true;
-                    continue;
-                }
-                Some("--ascii" | "--compatibility") => {
-                    compatibility = true;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        paths.push(PathBuf::from(arg));
-    }
-    Action::Play {
-        paths,
-        compatibility,
-    }
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    std::panic::set_hook(Box::new(|info| {
-        eprintln!("{}", core::diagnostics::redact(&info.to_string()));
-        let backtrace = std::backtrace::Backtrace::capture();
-        if backtrace.status() == std::backtrace::BacktraceStatus::Captured {
-            eprintln!("{}", core::diagnostics::redact(&backtrace.to_string()));
-        }
-    }));
-    match parse_args(std::env::args_os().skip(1)) {
-        Action::Version => println!("music-cli {}", env!("CARGO_PKG_VERSION")),
-        Action::Help => println!(
-            "music [--ascii] [--] [PATH ...]\n  --ascii        Compatibility mode for this run\n  --cache-info   Show data and cache paths and sizes\n  --clear-cache  Remove library and lyrics caches\n  --version      Print the version"
-        ),
-        Action::CacheInfo => cache::print_info()?,
-        Action::ClearCache => cache::clear()?,
-        Action::Play {
-            paths,
-            compatibility,
-        } => run(paths, compatibility)?,
-    }
-    Ok(())
-}
+    let cli_paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
 
-fn run(paths: Vec<PathBuf>, compatibility: bool) -> io::Result<()> {
-    let compatibility = compatibility || ui::appearance::auto_compatibility();
-    let _encoding = ui::appearance::ConsoleEncoding::utf8();
+    let mut app = App::new(cli_paths).map_err(|e| io::Error::other(e))?;
+
     enable_raw_mode()?;
     let mut session = TerminalSession::default();
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
+    execute!(
+        stdout,
+        EnterAlternateScreen,
+        crossterm::terminal::SetTitle("ECHO"),
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
+    let (caps, replay) = probe(&mut stdout);
+    session.protocol = caps.protocol();
+    app.graphics.set_caps(caps);
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
-    terminal.draw(|frame| {
-        frame.render_widget(Paragraph::new("music-cli - Загрузка..."), frame.area());
-    })?;
-
-    let mut app = App::new(paths, compatibility)
-        .map_err(|error| io::Error::other(core::diagnostics::redact(&error)))?;
-    // Display the interface immediately, before the capability probe waits for replies.
-    terminal.draw(|frame| ui::draw(frame, &mut app))?;
-    let replay = if app.compatibility_mode() {
-        Vec::new()
-    } else {
-        session.enhanced_input = true;
-        execute!(
-            terminal.backend_mut(),
-            EnableMouseCapture,
-            EnableBracketedPaste
-        )?;
-        let (caps, replay, keyboard_enhancements) = probe(terminal.backend_mut());
-        if keyboard_enhancements {
-            let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
-                | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
-                | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES;
-            match execute!(terminal.backend_mut(), PushKeyboardEnhancementFlags(flags)) {
-                Ok(()) => session.enhanced_keyboard = true,
-                Err(error) => {
-                    app.set_status(format!("Расширенный ввод терминала недоступен: {error}"))
-                }
-            }
-        }
-        session.protocol = caps.protocol();
-        app.graphics.set_caps(caps);
-        replay
-    };
 
     let mut replay = replay.into_iter();
-    #[cfg(windows)]
-    let mut background = core::media_controls::Background::start();
-    #[cfg(not(windows))]
-    let background = core::media_controls::Background::start();
 
-    let frame_budget = Duration::from_millis(33); // ~30 fps
+    #[cfg(windows)]
+    let mut system_media = windows_media::MediaSession::new();
+    let mut dirty = true;
+    let mut last_draw = Instant::now();
+    let mut was_hidden = false;
     let mut last_tick = Instant::now();
-    let mut last_draw = last_tick;
-    let mut input_dirty = true;
 
     let res = (|| -> io::Result<()> {
         while !app.should_quit {
@@ -180,29 +91,32 @@ fn run(paths: Vec<PathBuf>, compatibility: bool) -> io::Result<()> {
 
             app.tick(dt);
             #[cfg(windows)]
-            background.configure(&app.config);
-            for message in background.diagnostics.try_iter() {
-                app.record_background_diagnostic(&message);
-            }
-            // Bound the work on each frame even if another process floods the session bus.
-            for command in background.commands.try_iter().take(64) {
-                if let Some(action) = app.media_command(command) {
-                    background.window(action);
-                }
-                if app.should_quit {
-                    return Ok(());
-                }
-            }
-            #[cfg(windows)]
-            if std::mem::take(&mut app.tray_toggle_requested)
-                && let Some(action) =
-                    app.media_command(core::media_controls::Command::ToggleWindowVisibility)
+            system_media.tick(&mut app, dt);
+            let active = app.snapshot.state == core::types::TransportState::Playing
+                || app.fusion.intro.is_some()
+                || app
+                    .fusion
+                    .art_time
+                    .is_some_and(|t| t.elapsed().as_millis() < 900);
+            let idle =
+                !app.fusion.settings.no_eco && (!active || app.remote.hidden || app.has_modal());
+            let gaming = app.fusion.plus.gaming;
+            let frame_budget = Duration::from_millis(if gaming {
+                90
+            } else if idle && !app.media.show {
+                65
+            } else {
+                33
+            });
+            if !app.remote.hidden
+                && (dirty
+                    || was_hidden
+                    || (!idle && !gaming)
+                    || last_draw.elapsed() >= Duration::from_millis(if gaming { 520 } else { 230 }))
             {
-                background.window(action);
-            }
-            background.publish(app.media_snapshot());
-            let playing = app.snapshot.state == core::types::TransportState::Playing;
-            if playing || input_dirty || last_draw.elapsed() >= Duration::from_millis(250) {
+                if was_hidden {
+                    terminal.clear()?
+                }
                 terminal.draw(|f| ui::draw(f, &mut app))?;
                 if app.graphics.prepare_output(terminal.backend_mut())? {
                     terminal.clear()?;
@@ -210,32 +124,25 @@ fn run(paths: Vec<PathBuf>, compatibility: bool) -> io::Result<()> {
                 }
                 app.graphics.present(terminal.backend_mut())?;
                 last_draw = Instant::now();
-                input_dirty = false;
+                dirty = false;
             }
+            was_hidden = app.remote.hidden;
             for event in replay.by_ref() {
+                dirty = true;
                 ui::input::handle_event(&mut app, event);
-                input_dirty = true;
                 if app.should_quit {
                     return Ok(());
                 }
             }
 
             let elapsed = now.elapsed();
-            let budget = if playing || input_dirty {
-                frame_budget
-            } else {
-                Duration::from_millis(100)
-            };
-            let timeout = budget.saturating_sub(elapsed);
+            let timeout = frame_budget.saturating_sub(elapsed);
             if event::poll(timeout)? {
-                input_dirty = true;
+                dirty = true;
                 let evt = event::read()?;
                 ui::input::handle_event(&mut app, evt);
                 // Drain any queued input events in the same frame
-                for _ in 0..127 {
-                    if !event::poll(Duration::ZERO)? {
-                        break;
-                    }
+                while event::poll(Duration::ZERO)? {
                     let next = event::read()?;
                     ui::input::handle_event(&mut app, next);
                     if app.should_quit {
@@ -247,7 +154,6 @@ fn run(paths: Vec<PathBuf>, compatibility: bool) -> io::Result<()> {
         Ok(())
     })();
 
-    drop(background);
     let cleanup = app.graphics.cleanup(terminal.backend_mut());
     if res.is_err() || cleanup.is_err() {
         let _ = ui::terminal_graphics::erase_all(session.protocol, terminal.backend_mut());
@@ -255,7 +161,7 @@ fn run(paths: Vec<PathBuf>, compatibility: bool) -> io::Result<()> {
     drop(session);
     let config_error = app.shutdown();
     if let Some(error) = config_error {
-        eprintln!("{}", core::diagnostics::redact(error));
+        eprintln!("{error}");
     }
     res?;
     cleanup?;

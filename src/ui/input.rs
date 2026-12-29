@@ -1,43 +1,23 @@
 use crate::app::App;
 use crate::app::local::LocalView;
-use crate::core::media_controls::Command;
 use crate::core::types::{PlayerView, SourceTab};
 use crate::core::ytm::model::BrowseTarget;
 use crate::ui::hitboxes::HitAction;
 use crate::ui::keymap::{command_key, is_quit_shortcut};
 use crate::ui::settings::{self, SettingsAction};
 use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MediaKeyCode, MouseButton, MouseEvent,
-    MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Position;
 
 pub fn handle_event(app: &mut App, evt: Event) {
+    if super::extra::event(app, &evt) {
+        return;
+    }
+    if super::studio::event(app, &evt) || super::studio::drawer_event(app, &evt) {
+        return;
+    }
     match evt {
-        Event::Key(KeyEvent {
-            code: KeyCode::Media(code),
-            kind: KeyEventKind::Press,
-            ..
-        }) => {
-            let command = match code {
-                MediaKeyCode::PlayPause => Some(Command::TogglePlayPause),
-                MediaKeyCode::Play => Some(Command::Play),
-                MediaKeyCode::Pause => Some(Command::Pause),
-                MediaKeyCode::TrackNext => Some(Command::Next),
-                MediaKeyCode::TrackPrevious => Some(Command::Previous),
-                MediaKeyCode::Stop => Some(Command::Stop),
-                MediaKeyCode::FastForward => Some(Command::SeekRelative(10_000)),
-                MediaKeyCode::Rewind => Some(Command::SeekRelative(-10_000)),
-                _ => None,
-            };
-            if let Some(command) = command {
-                app.media_command(command);
-            }
-        }
-        Event::Key(KeyEvent {
-            code: KeyCode::Media(_),
-            ..
-        }) => {}
         Event::Key(key) if key.kind != KeyEventKind::Release => handle_key(app, key),
         Event::Resize(..) => {
             app.hitboxes.invalidate();
@@ -45,40 +25,12 @@ pub fn handle_event(app: &mut App, evt: Event) {
         }
         Event::Mouse(mouse) => handle_mouse(app, mouse),
         Event::Paste(text) => {
-            if let Some(dialog) = &mut app.lyrics_attachment {
-                dialog.paste(&text);
-            } else if let Some(crate::app::ytm_account::Dialog::Edit(form)) =
-                &mut app.ytm.account.dialog
-            {
+            if let Some(crate::app::ytm_account::Dialog::Edit(form)) = &mut app.ytm.account.dialog {
                 if let Some(field) = form.field() {
                     field.insert(&text);
                 }
-            } else if let Some(crate::app::ym::YmAuthDialog::TokenInput { input, .. }) =
-                &mut app.ym.auth_dialog
-            {
-                input.insert(&text);
-            } else if let Some(crate::app::sc::ScAuthDialog::TokenInput { input, .. }) =
-                &mut app.sc.auth_dialog
-            {
-                input.insert(&text);
-            } else if let Some(crate::app::vk::VkAuthDialog::TokenInput { input, .. }) =
-                &mut app.vk.auth_dialog
-            {
-                input.insert(&text);
-            } else if let Some(edit) = app.settings.edit.as_mut() {
-                edit.input.insert(&text);
             } else if app.show_folder_picker {
                 app.folder_input.insert(&text);
-            } else if matches!(
-                app.playlists.screen,
-                Some(
-                    crate::app::playlists::Screen::Input
-                        | crate::app::playlists::Screen::DownloadFolder(_)
-                        | crate::app::playlists::Screen::SaveRemote
-                )
-            ) {
-                app.playlists.input.insert(&text);
-                app.playlists.message = None;
             } else if app.search_focused && !app.has_modal() {
                 app.search_field_mut().insert(&text);
                 refresh_local_search(app);
@@ -94,29 +46,52 @@ fn refresh_local_search(app: &mut App) {
     }
 }
 
-fn handle_key(app: &mut App, key: KeyEvent) {
+fn navigate_back(app: &mut App) {
+    app.search_focused = false;
+    if app.view_mode != PlayerView::Split {
+        super::neon::library(app);
+    } else if app.active_tab == SourceTab::Yandex {
+        if app.ytm.expanded {
+            app.switch_tab(SourceTab::Yandex);
+        } else {
+            app.ytm_back();
+        }
+    } else if app.active_tab == SourceTab::Local {
+        app.go_up_local();
+    }
+}
+
+fn handle_key(app: &mut App, mut key: KeyEvent) {
+    if let KeyCode::Media(media) = key.code {
+        use crate::media::{Command, Origin};
+        use crossterm::event::MediaKeyCode as Key;
+        if key.kind == KeyEventKind::Press {
+            let cmd = match media {
+                Key::TrackNext => Command::Next,
+                Key::TrackPrevious => Command::Previous,
+                Key::PlayPause => Command::Toggle,
+                Key::Play => Command::Play,
+                Key::Pause => Command::Pause,
+                _ => return,
+            };
+            app.media_command(cmd, Origin::Terminal);
+        }
+        return;
+    }
+    if key.code == KeyCode::Left && key.modifiers == KeyModifiers::ALT {
+        if app.has_modal() {
+            key = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
+        } else {
+            navigate_back(app);
+            return;
+        }
+    }
     if app.show_folder_picker {
         app.folder_input.handle_key(key);
     }
 
     if is_quit_shortcut(key) {
-        app.media_command(Command::Quit);
-        return;
-    }
-
-    #[cfg(windows)]
-    if command_key(key) == Some(KeyCode::F(8)) {
-        app.tray_toggle_requested = true;
-        return;
-    }
-
-    if app.lyrics_attachment.is_some() {
-        super::lyrics_attachment::handle_key(app, key);
-        return;
-    }
-
-    if app.settings.edit.is_some() {
-        settings::handle_edit(app, key);
+        app.should_quit = true;
         return;
     }
 
@@ -162,33 +137,13 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    if app.ym.auth_dialog.is_some() {
-        handle_ym_auth_key(app, key);
-        app.hitboxes.invalidate();
-        return;
-    }
-
-    if app.sc.auth_dialog.is_some() {
-        handle_sc_auth_key(app, key);
-        app.hitboxes.invalidate();
-        return;
-    }
-
-    if app.vk.auth_dialog.is_some() {
-        handle_vk_auth_key(app, key);
-        app.hitboxes.invalidate();
-        return;
-    }
-
     if app.show_settings {
         if let Some(code) = command_key(key) {
             let action = match code {
                 KeyCode::Esc | KeyCode::Char('o' | 'O' | 'q' | 'Q') => Some(SettingsAction::Close),
                 KeyCode::Char('c' | 'C') => Some(SettingsAction::LibraryFolder),
-                KeyCode::Char('r' | 'R') => Some(SettingsAction::RefreshDevices),
                 #[cfg(windows)]
                 KeyCode::Char('m' | 'M') => Some(SettingsAction::OutputMode),
-                KeyCode::Char('i' | 'I') => Some(SettingsAction::InstallHelper),
                 KeyCode::Char('a' | 'A') => Some(SettingsAction::Icons),
                 KeyCode::Enter => Some(settings::focused(app)),
                 _ => None,
@@ -209,17 +164,10 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                     ),
                     KeyCode::Down | KeyCode::Char('j' | 'J') => settings::move_focus(app, 1, false),
                     KeyCode::Up | KeyCode::Char('k' | 'K') => settings::move_focus(app, -1, false),
-                    KeyCode::Left => settings::adjust_eq(app, -1),
-                    KeyCode::Right => settings::adjust_eq(app, 1),
                     _ => {}
                 }
             }
         }
-        return;
-    }
-
-    if app.playlists.screen.is_some() {
-        super::playlists::handle_key(app, key);
         return;
     }
 
@@ -247,16 +195,18 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    if code == KeyCode::F(9) {
-        app.add_remote_track(key.modifiers.contains(KeyModifiers::SHIFT));
-        return;
-    }
-
-    if code == KeyCode::F(7) {
-        app.toggle_playlists();
-        return;
-    }
-
+    let bound = super::hub::mapped(app, code);
+    let modifiers = if bound == code {
+        key.modifiers
+    } else if matches!(bound, KeyCode::Char('A'..='Z')) {
+        KeyModifiers::SHIFT
+    } else {
+        KeyModifiers::NONE
+    };
+    action(app, bound, modifiers);
+}
+pub(super) fn action(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
+    let key = KeyEvent::new(code, modifiers);
     if app.active_tab == SourceTab::Local && app.view_mode == PlayerView::Split {
         match code {
             KeyCode::F(n @ 1..=4) => {
@@ -271,8 +221,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         }
     }
 
-    if app.active_tab == SourceTab::YouTube
-        && app.view_mode == PlayerView::Split
+    if app.active_tab == SourceTab::Yandex
         && let KeyCode::F(n @ 1..=4) = code
     {
         let sections = [
@@ -285,155 +234,75 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         return;
     }
 
-    if app.active_tab == SourceTab::Yandex && app.view_mode == PlayerView::Split {
-        match code {
-            KeyCode::F(n @ 1..=4) => {
-                app.set_ym_section(crate::core::ym::model::YmSection::ALL[usize::from(n - 1)]);
-                return;
-            }
-            KeyCode::F(5) => {
-                app.ym_refresh();
-                return;
-            }
-            KeyCode::F(6) if app.ym.section == crate::core::ym::model::YmSection::Likes => {
-                app.toggle_ym_likes_filter();
-                return;
-            }
-            _ => {}
-        }
-    }
-
-    if app.active_tab == SourceTab::SoundCloud && app.view_mode == PlayerView::Split {
-        match code {
-            KeyCode::F(n @ 1..=4) => {
-                app.set_sc_section(crate::core::sc::model::ScSection::ALL[usize::from(n - 1)]);
-                return;
-            }
-            KeyCode::F(5) => {
-                app.sc_refresh();
-                return;
-            }
-            KeyCode::F(6) if app.sc.section == crate::core::sc::model::ScSection::Discover => {
-                app.request_sc_discover(true);
-                return;
-            }
-            _ => {}
-        }
-    }
-
-    if app.active_tab == SourceTab::Spotify && app.view_mode == PlayerView::Split {
-        match code {
-            KeyCode::F(1) => {
-                app.set_spotify_section(crate::core::spotify::SpSection::Liked);
-                return;
-            }
-            KeyCode::F(2) => {
-                app.set_spotify_section(crate::core::spotify::SpSection::Playlists);
-                return;
-            }
-            KeyCode::F(3) => {
-                app.set_spotify_section(crate::core::spotify::SpSection::Albums);
-                return;
-            }
-            KeyCode::F(5) => {
-                app.spotify_refresh();
-                return;
-            }
-            _ => {}
-        }
-    }
-
-    if app.active_tab == SourceTab::Vk && app.view_mode == PlayerView::Split {
-        match code {
-            KeyCode::F(1) => {
-                app.set_vk_section(crate::core::vk::model::VkSection::MyAudio);
-                return;
-            }
-            KeyCode::F(2) => {
-                app.set_vk_section(crate::core::vk::model::VkSection::Playlists);
-                return;
-            }
-            KeyCode::F(3) => {
-                app.set_vk_section(crate::core::vk::model::VkSection::Recommendations);
-                return;
-            }
-            KeyCode::F(5) => {
-                app.vk_refresh();
-                return;
-            }
-            _ => {}
-        }
-    }
-
-    if app.showing_ytm() && code == KeyCode::F(6) {
-        app.retry_ytm_search_as_guest();
-        return;
-    }
-    if app.showing_ytm() && code == KeyCode::F(5) {
+    if app.active_tab == SourceTab::Yandex && code == KeyCode::F(5) {
         app.open_ytm_collections();
         return;
     }
 
     match code {
+        #[cfg(windows)]
+        KeyCode::Char('x' | 'X') => app.media.show = true,
+        #[cfg(windows)]
+        KeyCode::Char('i' | 'I') => app.set_status(app.media.report()),
+        #[cfg(windows)]
+        KeyCode::Char('y' | 'Y') => {
+            app.media.disabled = !app.media.disabled;
+            app.set_status(if app.media.disabled {
+                "Глобальные клавиши отключены · Y включить"
+            } else {
+                "Глобальные клавиши включены · I проверить"
+            });
+        }
+        KeyCode::F(12) | KeyCode::Char('u' | 'U') => super::studio::open(app, false),
+        KeyCode::Char('`') => super::extra::open(app, 5),
+        KeyCode::Char('9') => super::extra::open(app, 4),
+        KeyCode::Char('0') => app.remote.minimize = true,
+        KeyCode::Char(c @ '6'..='8') => super::extra::open(app, c as u8 - b'5'),
+        KeyCode::Char('4') => super::neon::toggle(app, false),
+        KeyCode::Char('5') => super::neon::toggle(app, true),
+        KeyCode::Char('M') => app.studio.mini = true,
+        KeyCode::Char('t' | 'T') => super::studio::open(app, true),
         KeyCode::Char('q') | KeyCode::Char('Q') => app.should_quit = true,
         KeyCode::Char('?' | ',') => {
             app.show_help = true;
             app.hitboxes.invalidate();
         }
         KeyCode::Char('o') | KeyCode::Char('O') => app.open_settings(),
-        KeyCode::Char('t' | 'T') => app.open_lyrics_attachment(),
         KeyCode::Char('/' | '.') => {
-            app.show_split();
+            super::neon::library(app);
             app.search_focused = true;
         }
+        KeyCode::Char('a' | 'A') => app.open_artist(
+            key.modifiers.contains(KeyModifiers::SHIFT) || app.view_mode != PlayerView::Split,
+        ),
+        KeyCode::Char('w' | 'W') if app.active_tab == SourceTab::Yandex => {
+            app.ytm_section(BrowseTarget::WaveSettings)
+        }
+        KeyCode::Char('l' | 'L') => app.toggle_playing_rating(true),
+        KeyCode::Char('d' | 'D') => app.toggle_playing_rating(false),
+        KeyCode::Esc if app.active_tab == SourceTab::Yandex => navigate_back(app),
         KeyCode::Esc => {
-            if app.close_ytm_player_view() {
-                return;
-            }
             if app.view_mode != PlayerView::Split {
                 app.show_split();
-            } else if app.active_tab == SourceTab::Yandex
-                && app.ym.section == crate::core::ym::model::YmSection::Playlists
-                && app.ym.open_playlist.is_some()
-            {
-                app.ym_back();
-            } else if app.active_tab == SourceTab::SoundCloud
-                && app.sc.section == crate::core::sc::model::ScSection::Playlists
-                && app.sc.open_playlist.is_some()
-            {
-                app.sc_back();
-            } else if app.active_tab == SourceTab::Spotify && app.spotify_back() {
-            } else if app.active_tab == SourceTab::Vk
-                && app.vk.section == crate::core::vk::model::VkSection::Playlists
-                && app.vk.open_playlist.is_some()
-            {
-                app.vk_back();
             } else if !app.search_field().as_str().is_empty() {
                 app.search_field_mut().clear();
                 refresh_local_search(app);
             }
         }
-        KeyCode::Tab | KeyCode::Char('f') | KeyCode::Char('F') => app.cycle_player_view(),
+        KeyCode::Tab if app.studio.opts.neon => super::neon::cycle_layout(app),
+        KeyCode::Char('f' | 'F') if app.studio.opts.neon => super::neon::toggle_player(app),
+        KeyCode::Tab | KeyCode::Char('f' | 'F') => app.cycle_player_view(),
         KeyCode::Char(' ') => app.toggle_pause(),
         KeyCode::Enter => {
             if app.view_mode == PlayerView::Split {
                 app.play_current_tab_selection();
             }
         }
-        KeyCode::Backspace => {
-            if app.view_mode == PlayerView::Split {
-                match app.active_tab {
-                    SourceTab::Local => app.go_up_local(),
-                    SourceTab::YouTube => app.ytm_back(),
-                    SourceTab::Radio => {}
-                    SourceTab::Yandex => app.ym_back(),
-                    SourceTab::SoundCloud => app.sc_back(),
-                    SourceTab::Spotify => {
-                        app.spotify_back();
-                    }
-                    SourceTab::Vk => app.vk_back(),
-                }
-            }
+        KeyCode::Backspace => navigate_back(app),
+        KeyCode::Up | KeyCode::Down
+            if app.view_mode != PlayerView::Split && key.modifiers.is_empty() =>
+        {
+            app.adjust_volume(if code == KeyCode::Up { 0.05 } else { -0.05 });
         }
         KeyCode::Down | KeyCode::Char('j' | 'J') => {
             if app.view_mode != PlayerView::Split {
@@ -455,12 +324,8 @@ fn handle_key(app: &mut App, key: KeyEvent) {
             app.hitboxes.invalidate();
             match app.active_tab {
                 SourceTab::Local => app.selected_idx = 0,
-                SourceTab::YouTube => app.ytm_move_card(app.ytm.current.shelf, isize::MIN),
+                SourceTab::Yandex => app.ytm_move_card(app.ytm.current.shelf, isize::MIN),
                 SourceTab::Radio => app.radio_selected = 0,
-                SourceTab::Yandex => app.ym.selected = 0,
-                SourceTab::SoundCloud => app.sc.selected = 0,
-                SourceTab::Spotify => app.spotify.selected = 0,
-                SourceTab::Vk => app.vk.selected = 0,
             }
         }
         KeyCode::End => {
@@ -469,21 +334,9 @@ fn handle_key(app: &mut App, key: KeyEvent) {
                 SourceTab::Local if !app.local_rows.is_empty() => {
                     app.selected_idx = app.local_rows.len() - 1;
                 }
-                SourceTab::YouTube => app.ytm_move_card(app.ytm.current.shelf, isize::MAX),
+                SourceTab::Yandex => app.ytm_move_card(app.ytm.current.shelf, isize::MAX),
                 SourceTab::Radio if !app.radio_stations.is_empty() => {
                     app.radio_selected = app.radio_stations.len() - 1;
-                }
-                SourceTab::Yandex if app.ym.visible_len() > 0 => {
-                    app.ym.selected = app.ym.visible_len() - 1;
-                }
-                SourceTab::SoundCloud if app.sc.visible_len() > 0 => {
-                    app.sc.selected = app.sc.visible_len() - 1;
-                }
-                SourceTab::Spotify if app.spotify.visible_len() > 0 => {
-                    app.spotify.selected = app.spotify.visible_len() - 1;
-                }
-                SourceTab::Vk if app.vk.visible_len() > 0 => {
-                    app.vk.selected = app.vk.visible_len() - 1;
                 }
                 _ => {}
             }
@@ -491,7 +344,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Right => {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
                 app.next_track();
-            } else if app.active_tab == SourceTab::YouTube && app.view_mode == PlayerView::Split {
+            } else if app.active_tab == SourceTab::Yandex && app.view_mode == PlayerView::Split {
                 app.ytm_move_grid(1, 0);
             } else {
                 app.seek_relative_ms(10_000);
@@ -500,7 +353,7 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Left => {
             if key.modifiers.contains(KeyModifiers::SHIFT) {
                 app.prev_track();
-            } else if app.active_tab == SourceTab::YouTube && app.view_mode == PlayerView::Split {
+            } else if app.active_tab == SourceTab::Yandex && app.view_mode == PlayerView::Split {
                 app.ytm_move_grid(-1, 0);
             } else {
                 app.seek_relative_ms(-10_000);
@@ -510,115 +363,33 @@ fn handle_key(app: &mut App, key: KeyEvent) {
         KeyCode::Char('p') | KeyCode::Char('P') => app.prev_track(),
         KeyCode::Char('+' | '=' | ']' | '}') => app.adjust_volume(0.05),
         KeyCode::Char('-' | '[' | '{') => app.adjust_volume(-0.05),
-        KeyCode::Char('<') => app.adjust_playback_speed(-0.1),
-        KeyCode::Char('>') => app.adjust_playback_speed(0.1),
-        KeyCode::Char('0') => app.set_playback_speed(1.0),
         KeyCode::Char('z') | KeyCode::Char('Z') => app.toggle_shuffle(),
         KeyCode::Char('r') | KeyCode::Char('R') => app.cycle_repeat(),
         KeyCode::Char('v') | KeyCode::Char('V') => app.cycle_cover_mode(),
         KeyCode::Char('g') | KeyCode::Char('G') => app.cycle_glyph_palette(),
         KeyCode::Char('h' | 'H') => app.toggle_zen_hands(),
         KeyCode::Char('e') | KeyCode::Char('E') => app.cycle_visualizer_mode(),
-        KeyCode::Char('m' | 'M')
-            if app.active_tab == SourceTab::YouTube && app.view_mode == PlayerView::Split =>
-        {
+        KeyCode::Char('m') | KeyCode::F(8) if app.active_tab == SourceTab::Yandex => {
             app.ytm_start_mix()
         }
-        KeyCode::Char('d' | 'D') => {
-            app.download_selected_yt(key.modifiers.contains(KeyModifiers::SHIFT))
+        KeyCode::Char('c' | 'C') if app.active_tab == SourceTab::Local => app.open_folder_picker(),
+        KeyCode::F(6) if app.active_tab == SourceTab::Yandex => {
+            app.ytm_account_action(crate::app::ytm_account::AccountAction::Device);
         }
-        KeyCode::Char('i') | KeyCode::Char('I') => {
-            if app.active_tab == SourceTab::YouTube && !app.ytm.capabilities.helper {
-                app.install_yt_dlp();
-            }
-        }
-        KeyCode::Char('l' | 'L') if app.active_tab == SourceTab::Yandex => {
-            app.open_ym_auth_dialog();
-        }
-        KeyCode::Char('l' | 'L') if app.active_tab == SourceTab::SoundCloud => {
-            app.open_sc_auth_dialog();
-        }
-        KeyCode::Char('l' | 'L') if app.active_tab == SourceTab::Spotify => {
-            app.spotify_login_or_logout();
-        }
-        KeyCode::Char('l' | 'L') if app.active_tab == SourceTab::Vk => {
-            app.vk_open_auth_dialog();
-        }
-        KeyCode::Char('b' | 'B') if app.active_tab == SourceTab::Yandex => {
-            app.ym_like_selected(key.modifiers.contains(KeyModifiers::SHIFT))
-        }
-        KeyCode::Char('b' | 'B') if app.active_tab == SourceTab::Vk => {
-            app.vk_add_selected_to_my_audio();
-        }
-        KeyCode::Char('b' | 'B') => app.toggle_favorite_radio(),
+        KeyCode::F(9) => app.enqueue_selected(true),
+        KeyCode::F(10) => app.enqueue_selected(false),
+        KeyCode::F(7) if app.active_tab == SourceTab::Yandex => app.ytm_play_wave(),
+        KeyCode::Char('b') | KeyCode::Char('B') => app.toggle_favorite_radio(),
         KeyCode::Char('s') => app.cycle_sort(false),
         KeyCode::Char('S') => app.cycle_sort(true),
         KeyCode::Char('1') => app.switch_tab(SourceTab::Local),
-        KeyCode::Char('2') => app.switch_tab(SourceTab::YouTube),
+        KeyCode::Char('2') => app.switch_tab(SourceTab::Yandex),
         KeyCode::Char('3') => app.switch_tab(SourceTab::Radio),
-        KeyCode::Char('4') => app.switch_tab(SourceTab::Yandex),
-        KeyCode::Char('5') => app.switch_tab(SourceTab::SoundCloud),
-        KeyCode::Char('6') => app.switch_tab(SourceTab::Spotify),
-        KeyCode::Char('7') => app.switch_tab(SourceTab::Vk),
-        _ => {}
-    }
-}
-
-fn handle_ym_auth_key(app: &mut App, key: KeyEvent) {
-    if let Some(crate::app::ym::YmAuthDialog::TokenInput { input, .. }) = &mut app.ym.auth_dialog {
-        input.handle_key(key);
-    }
-    match command_key(key) {
-        Some(KeyCode::Esc) => app.close_ym_auth_dialog(),
-        Some(KeyCode::Tab) => app.switch_ym_auth_mode(),
-        Some(KeyCode::Enter) => app.submit_ym_auth_dialog(),
-        _ => {}
-    }
-}
-
-fn handle_sc_auth_key(app: &mut App, key: KeyEvent) {
-    if let Some(crate::app::sc::ScAuthDialog::TokenInput { input, .. }) = &mut app.sc.auth_dialog {
-        input.handle_key(key);
-    }
-    match command_key(key) {
-        Some(KeyCode::Esc) => app.close_sc_auth_dialog(),
-        Some(KeyCode::Enter) => app.submit_sc_auth_dialog(),
-        _ => {}
-    }
-}
-
-fn handle_vk_auth_key(app: &mut App, key: KeyEvent) {
-    if let Some(crate::app::vk::VkAuthDialog::TokenInput { input, .. }) = &mut app.vk.auth_dialog {
-        input.handle_key(key);
-    }
-    match command_key(key) {
-        Some(KeyCode::Esc) => app.vk.auth_dialog = None,
-        Some(KeyCode::Enter) => {
-            if matches!(
-                app.vk.auth_dialog,
-                Some(crate::app::vk::VkAuthDialog::AccountMenu)
-            ) {
-                app.vk_logout();
-            } else {
-                app.vk_submit_token();
-            }
-        }
-        Some(KeyCode::Char('x' | 'X'))
-            if matches!(
-                app.vk.auth_dialog,
-                Some(crate::app::vk::VkAuthDialog::AccountMenu)
-            ) =>
-        {
-            app.vk_logout();
-        }
         _ => {}
     }
 }
 
 fn handle_mouse(app: &mut App, mouse: MouseEvent) {
-    if app.settings.edit.is_some() || app.lyrics_attachment.is_some() {
-        return;
-    }
     let point = Position::new(mouse.column, mouse.row);
     let modal = app.has_modal();
     app.hitboxes.point_at(point);
@@ -635,11 +406,6 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
     if modal && scroll != 0 {
         if app.ytm.account.dialog.is_some() {
             crate::ui::ytm_account::scroll(app, scroll);
-            app.hitboxes.invalidate();
-            return;
-        }
-        if app.playlists.screen.is_some() && !app.show_folder_picker {
-            app.playlists.move_selection(scroll * 3);
             app.hitboxes.invalidate();
             return;
         }
@@ -665,11 +431,15 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
         match target.action {
             HitAction::Volume => app.adjust_volume(-0.05 * scroll as f32),
             HitAction::TrackList => app.move_active_list(scroll * 3),
+            HitAction::LyricsScroll | HitAction::SeekLine(_) => app.scroll_lyrics(scroll),
             HitAction::YtmCard(..) => app.ytm_move_grid(0, scroll),
             _ => {}
         }
         app.hitboxes.invalidate();
-    } else if mouse.kind == MouseEventKind::Down(MouseButton::Left) {
+    } else if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+        || (mouse.kind == MouseEventKind::Drag(MouseButton::Left)
+            && matches!(target.action, HitAction::Volume | HitAction::Progress))
+    {
         match target.action {
             HitAction::Settings(action) => settings::activate(app, action),
             HitAction::Back10 => app.seek_relative_ms(-10_000),
@@ -683,42 +453,55 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             HitAction::GlyphMode => app.cycle_glyph_palette(),
             HitAction::ToggleZenHands => app.toggle_zen_hands(),
             HitAction::Visualizer => app.cycle_visualizer_mode(),
+            #[cfg(windows)]
+            HitAction::Show => app.media.show = true,
+            HitAction::Fusion(p) => super::extra::open(app, p),
+            HitAction::ChangeTheme => super::neon::toggle(app, false),
+            HitAction::Density => super::neon::toggle(app, true),
+            HitAction::Chart => app.ytm_section(BrowseTarget::Explore),
+            HitAction::Likes => app.ytm_section(BrowseTarget::Likes),
+            HitAction::Lyrics => {
+                app.ytm.expanded = app.active_tab == SourceTab::Yandex;
+                app.view_mode = PlayerView::SideLyrics;
+                app.hitboxes.invalidate();
+            }
+            HitAction::Mini => app.studio.mini = true,
+            HitAction::Studio => super::studio::open(app, false),
+            HitAction::Queue => super::studio::open(app, true),
+            HitAction::PlayerView if app.studio.opts.neon => super::neon::toggle_player(app),
+            HitAction::CycleLayout => super::neon::cycle_layout(app),
+            HitAction::ReturnToLibrary => super::neon::library(app),
+            HitAction::SeekLine(ms) => app.seek_to_ms(ms),
+            HitAction::LyricsScroll => {}
             HitAction::PlayerView => app.cycle_player_view(),
             HitAction::Progress => {
                 if let Some(duration) = app.snapshot.duration_ms {
-                    let relative =
-                        f64::from(point.x - target.rect.x) / f64::from(target.rect.width);
+                    let relative = f64::from(point.x - target.rect.x)
+                        / f64::from(target.rect.width.saturating_sub(1).max(1));
                     app.seek_to_ms((duration as f64 * relative) as u64);
                 }
             }
             HitAction::Tab(tab) => app.switch_tab(tab),
-            HitAction::YmSection(section) => app.set_ym_section(section),
-            HitAction::ScSection(section) => app.set_sc_section(section),
-            HitAction::SpSection(section) => app.set_spotify_section(section),
-            HitAction::VkSection(section) => app.set_vk_section(section),
             HitAction::LocalTab(view) => app.switch_local_view(view),
             HitAction::LocalBreadcrumb(depth) => app.go_to_local_depth(depth),
             HitAction::PlayFolder => app.play_local_folder(),
-            HitAction::Playlists(action) => super::playlists::activate(app, action),
             HitAction::Search => app.search_focused = true,
+            HitAction::PlayingRating(positive) => app.toggle_playing_rating(positive),
             HitAction::YtmWave => app.ytm_play_wave(),
+            HitAction::YtmHome => app.ytm_section(BrowseTarget::Home),
+            HitAction::YtmLibrary => app.ytm_section(BrowseTarget::Library),
+            HitAction::WaveSettings => app.ytm_section(BrowseTarget::WaveSettings),
+            HitAction::Artist(playing) => app.open_artist(playing),
             HitAction::YtmCollections => app.open_ytm_collections(),
             HitAction::YtmOpenSettings => app.open_settings(),
-            HitAction::YtmGuestSearch => app.retry_ytm_search_as_guest(),
+            HitAction::YtmLogin => {
+                app.ytm_account_action(crate::app::ytm_account::AccountAction::Device)
+            }
             HitAction::YtmCollectionAction(action) => {
                 crate::ui::ytm_account::click_collection(app, action)
             }
             HitAction::YtmDialogField(index) => crate::ui::ytm_account::click_field(app, index),
-            HitAction::YtmDialogSubmit => {
-                if matches!(
-                    app.ytm.account.dialog,
-                    Some(crate::app::ytm_account::Dialog::ConfirmBrowser { .. })
-                ) {
-                    app.confirm_browser_import();
-                } else {
-                    app.submit_ytm_dialog();
-                }
-            }
+            HitAction::YtmDialogSubmit => app.submit_ytm_dialog(),
             HitAction::YtmDialogCancel => app.cancel_ytm_dialog(),
             HitAction::YtmBack => app.ytm_back(),
             HitAction::YtmCard(shelf, card) => {
@@ -737,12 +520,12 @@ fn handle_mouse(app: &mut App, mouse: MouseEvent) {
             }
             HitAction::Sort => app.cycle_sort(false),
             HitAction::TrackList => app.click_active_list_row(usize::from(point.y - target.rect.y)),
-            HitAction::Volume if app.showing_ytm() => {
+            HitAction::Volume => {
                 let fraction = f32::from(point.x - target.rect.x)
                     / f32::from(target.rect.width.saturating_sub(1).max(1));
                 app.adjust_volume(fraction - app.config.volume);
             }
-            HitAction::Volume | HitAction::SettingsViewport => {}
+            HitAction::SettingsViewport => {}
         }
     }
 }
@@ -760,44 +543,87 @@ mod tests {
     }
 
     #[test]
-    fn media_keys_use_transport_even_with_a_focused_form() {
-        use crate::core::queue::QueueSource;
-        use crate::core::types::{AudioCommand, TransportState};
-        let (mut app, audio, _) = App::for_test(AppConfig::default());
-        app.show_folder_picker = true;
-        app.snapshot.state = TransportState::Playing;
-        press(&mut app, KeyCode::Media(MediaKeyCode::Play));
-        let toggle = KeyCode::Media(MediaKeyCode::PlayPause);
-        for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+    fn mini_shortcut_mouse_and_search_do_not_conflict() {
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        app.switch_tab(SourceTab::Yandex);
+        let mut term = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        term.draw(|f| crate::ui::draw(f, &mut app)).unwrap();
+        click(&mut app, HitAction::Mini);
+        assert!(std::mem::take(&mut app.studio.mini));
+        press(&mut app, KeyCode::F(11));
+        assert!(!app.studio.mini);
+        for c in ['M', 'Ь'] {
+            let evt = Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::SHIFT));
+            handle_event(&mut app, evt.clone());
+            assert!(std::mem::take(&mut app.studio.mini));
+            app.search_focused = true;
+            handle_event(&mut app, evt);
+            assert!(!app.studio.mini);
+            app.search_focused = false;
+        }
+        press(&mut app, KeyCode::Char('u'));
+        press(&mut app, KeyCode::Char('M'));
+        assert!(app.studio.mini);
+        assert!(app.studio.panel.is_none());
+    }
+    #[test]
+    fn expanded_volume_tracks_mouse_at_both_ends() {
+        let (mut app, _audio, _) = App::for_test(AppConfig::default());
+        app.switch_tab(SourceTab::Yandex);
+        app.cycle_player_view();
+        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &mut app))
+            .unwrap();
+        let rect = app.hitboxes.target(&HitAction::Volume).unwrap().rect;
+        for (kind, column, expected) in [
+            (MouseEventKind::Down(MouseButton::Left), rect.x, 0.0),
+            (
+                MouseEventKind::Drag(MouseButton::Left),
+                rect.right() - 1,
+                1.0,
+            ),
+        ] {
             handle_event(
                 &mut app,
-                Event::Key(KeyEvent::new_with_kind(toggle, KeyModifiers::NONE, kind)),
+                Event::Mouse(MouseEvent {
+                    kind,
+                    column,
+                    row: rect.y,
+                    modifiers: KeyModifiers::NONE,
+                }),
             );
+            assert_eq!(app.config.volume, expected);
         }
-        assert!(audio.try_recv().is_err());
-        press(&mut app, toggle);
-        assert!(matches!(
-            audio.try_recv().unwrap(),
-            AudioCommand::SetPaused(true)
-        ));
-        app.snapshot.state = TransportState::Paused;
-        press(&mut app, KeyCode::Media(MediaKeyCode::Pause));
-        assert!(audio.try_recv().is_err());
-        press(&mut app, KeyCode::Media(MediaKeyCode::Play));
-        assert!(matches!(
-            audio.try_recv().unwrap(),
-            AudioCommand::SetPaused(false)
-        ));
-        app.queue.replace(
-            vec![(1, QueueSource::Local), (2, QueueSource::Local)],
-            0,
-            false,
+    }
+
+    #[test]
+    fn keyboard_back_restores_search_and_respects_text_editing() {
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        app.switch_tab(SourceTab::Yandex);
+        app.ytm.search.set("Кино");
+        app.submit_search();
+        app.ytm_section(BrowseTarget::Browse {
+            id: "42".into(),
+            params: Some("artist:Кино".into()),
+        });
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.ytm.current.target, BrowseTarget::Search("Кино".into()));
+        press(&mut app, KeyCode::Char('/'));
+        press(&mut app, KeyCode::Backspace);
+        assert_eq!(app.ytm.search.as_str(), "Кин");
+        press(&mut app, KeyCode::Esc);
+        assert!(!app.search_focused);
+        handle_event(
+            &mut app,
+            Event::Key(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT)),
         );
-        press(&mut app, KeyCode::Media(MediaKeyCode::TrackNext));
-        assert_eq!(app.queue.position(), Some(1));
-        press(&mut app, KeyCode::Media(MediaKeyCode::TrackPrevious));
-        assert_eq!(app.queue.position(), Some(0));
-        assert!(app.show_folder_picker);
+        assert_eq!(app.ytm.current.target, BrowseTarget::Home);
+        assert!(app.ytm.search.as_str().is_empty());
+        app.cycle_player_view();
+        assert!(app.ytm.expanded);
+        press(&mut app, KeyCode::Backspace);
+        assert!(!app.ytm.expanded);
     }
 
     fn click(app: &mut App, action: HitAction) {
@@ -811,79 +637,6 @@ mod tests {
                 modifiers: KeyModifiers::NONE,
             }),
         );
-    }
-
-    #[test]
-    fn source_switch_restores_the_youtube_browser_or_player_view() {
-        let (mut app, _, _) = App::for_test(AppConfig::default());
-        press(&mut app, KeyCode::Tab);
-        assert_eq!(app.view_mode, PlayerView::CoverLyrics);
-
-        press(&mut app, KeyCode::Char('2'));
-        assert!(app.showing_ytm());
-        press(&mut app, KeyCode::Tab);
-        assert!(!app.showing_ytm());
-        assert_eq!(app.view_mode, PlayerView::Split);
-
-        press(&mut app, KeyCode::Char('1'));
-        assert_eq!(app.view_mode, PlayerView::CoverLyrics);
-        press(&mut app, KeyCode::Char('2'));
-        assert!(!app.showing_ytm());
-        assert_eq!(app.view_mode, PlayerView::Split);
-
-        press(&mut app, KeyCode::Tab);
-        press(&mut app, KeyCode::Char('3'));
-        assert_eq!(app.view_mode, PlayerView::Split);
-        press(&mut app, KeyCode::Char('2'));
-        assert_eq!(app.view_mode, PlayerView::CoverLyrics);
-
-        press(&mut app, KeyCode::Char('2'));
-        assert!(!app.showing_ytm());
-        assert_eq!(app.view_mode, PlayerView::CoverLyrics);
-        press(&mut app, KeyCode::Esc);
-        assert!(app.showing_ytm());
-        press(&mut app, KeyCode::Tab);
-        assert_eq!(app.view_mode, PlayerView::CoverLyrics);
-    }
-
-    #[test]
-    fn repeated_source_keys_keep_the_current_list_search_and_layout() {
-        let (mut app, _, _) = App::for_test(AppConfig::default());
-        for (key, tab) in [
-            ('1', SourceTab::Local),
-            ('2', SourceTab::YouTube),
-            ('3', SourceTab::Radio),
-        ] {
-            press(&mut app, KeyCode::Char(key));
-            press(&mut app, KeyCode::Tab);
-            if tab == SourceTab::YouTube {
-                press(&mut app, KeyCode::Tab);
-            }
-            app.search_field_mut().set("fixture search");
-            app.selected_idx = 7;
-            app.ytm.current.grid_scroll = 3;
-            app.radio_selected = 5;
-            for kind in [KeyEventKind::Press, KeyEventKind::Repeat] {
-                handle_event(
-                    &mut app,
-                    Event::Key(KeyEvent::new_with_kind(
-                        KeyCode::Char(key),
-                        KeyModifiers::NONE,
-                        kind,
-                    )),
-                );
-            }
-            assert_eq!(app.active_tab, tab);
-            assert_eq!(app.view_mode, PlayerView::CoverLyrics);
-            assert_eq!(app.search_field().as_str(), "fixture search");
-            assert_eq!(app.selected_idx, 7);
-            assert_eq!(app.ytm.current.grid_scroll, 3);
-            assert_eq!(app.radio_selected, 5);
-            app.search_focused = true;
-            app.switch_tab(tab);
-            assert!(app.search_focused);
-            app.search_focused = false;
-        }
     }
 
     #[test]
@@ -916,14 +669,15 @@ mod tests {
         let (mut app, _commands, _events) = App::for_test(config);
         press(&mut app, KeyCode::Char('E'));
         assert_eq!(app.config.visualizer_mode, VisualizerMode::Bars);
-        press(&mut app, KeyCode::Char('У'));
-        assert_eq!(app.config.visualizer_mode, VisualizerMode::Scope);
-        press(&mut app, KeyCode::Char('e'));
-        assert_eq!(app.config.visualizer_mode, VisualizerMode::Vectorscope);
-        press(&mut app, KeyCode::Char('e'));
-        assert_eq!(app.config.visualizer_mode, VisualizerMode::Ring);
-        press(&mut app, KeyCode::Char('e'));
-        assert_eq!(app.config.visualizer_mode, VisualizerMode::Off);
+        for next in [
+            VisualizerMode::Retro,
+            VisualizerMode::Mirror,
+            VisualizerMode::Scope,
+            VisualizerMode::Off,
+        ] {
+            press(&mut app, KeyCode::Char('У'));
+            assert_eq!(app.config.visualizer_mode, next);
+        }
         let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
         terminal
             .draw(|frame| crate::ui::draw(frame, &mut app))
@@ -1120,6 +874,28 @@ mod local_tests {
     }
 
     #[test]
+    fn arrows_change_local_selection_without_starting_playback() {
+        let fixture = TestLibrary::new();
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        app.roots = vec![fixture.0.clone()];
+        batch(
+            &mut app,
+            ScanBatch {
+                tracks: vec![fixture.track("first.mp3"), fixture.track("second.mp3")],
+                ..Default::default()
+            },
+        );
+        let volume = app.config.volume;
+        press(&mut app, KeyCode::Down);
+        assert_eq!(app.selected_idx, 1);
+        assert_eq!(app.config.volume, volume);
+        press(&mut app, KeyCode::Up);
+        assert_eq!(app.selected_idx, 0);
+        assert_eq!(app.config.volume, volume);
+        assert!(app.queue.current().is_none());
+    }
+
+    #[test]
     fn local_search_is_per_view_and_cyrillic_commands_preserve_raw_input() {
         let fixture = TestLibrary::new();
         let mut track = fixture.track("Артист - Весна.mp3");
@@ -1294,7 +1070,7 @@ mod local_tests {
         );
 
         let selection = app.selected_idx;
-        for key in [6, 8, 9] {
+        for key in 6..=8 {
             press(&mut app, KeyCode::F(key));
             assert_eq!(app.selected_idx, selection);
             assert_eq!(app.visible_ids, [one_id, one_id, two_id]);
@@ -1305,6 +1081,13 @@ mod local_tests {
             assert!(!app.search_focused && !app.has_modal());
             assert!(audio.try_recv().is_err());
         }
+        let current = app.queue.current().unwrap().id;
+        let remaining = app.queue.remaining();
+        press(&mut app, KeyCode::F(9));
+        press(&mut app, KeyCode::F(10));
+        assert_eq!(app.queue.remaining(), remaining + 2);
+        assert_eq!(app.queue.current().unwrap().id, current);
+        assert_eq!(app.visible_ids, [one_id, one_id, two_id]);
         assert_eq!(fs::read(imported).unwrap(), original);
         assert!(!json.exists());
     }

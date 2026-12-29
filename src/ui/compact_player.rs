@@ -3,7 +3,7 @@ use crate::core::types::{CoverMode, GlyphPalette, TransportState, format_time_ms
 use crate::ui::art_widget::AsciiFrameWidget;
 use crate::ui::cover_pane::request_cover;
 use crate::ui::hitboxes::HitAction;
-use crate::ui::icons::{cells, fit_cells};
+use crate::ui::icons::fit_cells;
 use crate::ui::terminal_graphics::Surface;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -39,11 +39,8 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         rows[0]
     };
     frame.render_widget(
-        Paragraph::new(
-            app.hd_fallback()
-                .unwrap_or_else(|| "─".repeat(usize::from(divider.width))),
-        )
-        .style(Style::new().fg(Color::Rgb(56, 64, 82))),
+        Paragraph::new("─".repeat(usize::from(divider.width)))
+            .style(Style::new().fg(Color::Rgb(56, 64, 82))),
         divider,
     );
     if show_cover {
@@ -56,7 +53,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                 rect.width.into(),
                 rect.height.into(),
                 CoverMode::StaticGlow,
-                app.graphics.caps().effective(app.requested_palette()),
+                GlyphPalette::HalfBlock,
                 0.0,
                 None,
             );
@@ -103,6 +100,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         app.hitboxes.add(rect, action);
     }
 
+    app.hitboxes.add(cols[1], HitAction::Artist(true));
+    if rows[0].height > 0 && cols[5].width > 1 {
+        let rect = Rect::new(cols[5].x, rows[0].y, cols[5].width, 1);
+        crate::ui::player_pane::draw_volume(frame, app, rect);
+    }
     let duration = app.snapshot.duration_ms.filter(|&ms| ms > 0);
     let time = if let Some(duration) = duration {
         format!(
@@ -115,7 +117,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     } else {
         "–:––".into()
     };
-    let time_width = cells(&time).saturating_add(2);
+    let time_width = (time.len() + 2) as u16;
     let [time_area, progress] =
         Layout::horizontal([Constraint::Length(time_width), Constraint::Min(0)]).areas(rows[2]);
     frame.render_widget(Paragraph::new(time).style(muted), time_area);
@@ -124,10 +126,11 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         ((app.snapshot.position_ms.min(duration) as u128 * width as u128) / duration as u128)
             as usize
     });
+    let (left, right) = app.peak_sections(width, filled, false);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("━".repeat(filled), Style::new().fg(Color::LightRed)),
-            Span::styled("─".repeat(width - filled), muted),
+            Span::styled(left, Style::new().fg(Color::LightRed)),
+            Span::styled(right, muted),
         ])),
         progress,
     );
@@ -148,7 +151,7 @@ mod tests {
     fn controls_are_pinned_to_bottom_and_only_seekable_known_vod_has_a_progress_target() {
         for (width, height) in [(80, 24), (120, 36)] {
             let (mut app, audio, _) = App::for_test(AppConfig::default());
-            app.switch_tab(SourceTab::YouTube);
+            app.switch_tab(SourceTab::Yandex);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             for (seekable, duration) in [
                 (false, None),

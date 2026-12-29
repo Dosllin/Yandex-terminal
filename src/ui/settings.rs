@@ -1,12 +1,7 @@
 use crate::app::App;
 use crate::app::ytm_account::AccountAction;
-use crate::core::audio::eq::{BAND_LABELS, EqPreset};
-use crate::core::discord_rpc::valid_client_id;
-use crate::core::media_controls::hotkey::HotkeyAction;
 use crate::core::types::IconSet;
 use crate::ui::hitboxes::{HitAction, HitLayer};
-use crate::ui::text_input::TextField;
-use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -20,33 +15,12 @@ pub enum SettingsAction {
     Device(Option<String>),
     #[cfg(windows)]
     OutputMode,
-    InstallHelper,
-    RefreshDevices,
-    Proxy,
-    ScCacheLimit,
-    ClearScCache,
     YtmAccount(AccountAction),
     PlayerView,
     Visualizer,
     CoverMode,
     GlyphMode,
     Icons,
-    GlobalHotkeys,
-    Hotkey(HotkeyAction),
-    EqToggle,
-    EqPreset,
-    EqBand(usize),
-    EqReset,
-    PlaybackSpeed,
-    NormalizeLoudness,
-    Crossfade,
-    CopyDiagnostics,
-    DiscordToggle,
-    DiscordClientId,
-    #[cfg(windows)]
-    TrayEnabled,
-    #[cfg(windows)]
-    TrayVisibility,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,7 +29,6 @@ enum RowId {
     Section(&'static str),
     Info(&'static str),
     Root(PathBuf),
-    BackgroundDiagnostic(usize),
 }
 
 struct Row {
@@ -135,17 +108,11 @@ impl Row {
     }
 }
 
+#[derive(Debug)]
 pub struct SettingsState {
     focus: SettingsAction,
     top: Option<RowId>,
     viewport_height: usize,
-    pub edit: Option<SettingsEdit>,
-}
-
-pub struct SettingsEdit {
-    action: SettingsAction,
-    pub input: TextField,
-    error: Option<String>,
 }
 
 impl Default for SettingsState {
@@ -154,7 +121,6 @@ impl Default for SettingsState {
             focus: SettingsAction::LibraryFolder,
             top: None,
             viewport_height: 0,
-            edit: None,
         }
     }
 }
@@ -271,116 +237,13 @@ fn rows(app: &App) -> Vec<Row> {
         rows.push(row);
     }
 
-    rows.push(Row::action(
-        SettingsAction::RefreshDevices,
-        "Обновить список аудиовыходов [R]",
-    ));
-
-    if let Some(message) = &app.audio_output_error {
-        rows.push(Row::info("audio_error", message));
-    }
-
-    rows.push(Row::section("Сеть"));
-    rows.push(Row::action(SettingsAction::Proxy, "Настроить прокси"));
-    rows.push(Row::section("Кэш SoundCloud"));
-    rows.push(Row::action(
-        SettingsAction::ScCacheLimit,
-        format!("Лимит · {} МиБ", app.config.sc_cache_limit_mb),
-    ));
-    if let Some(stats) = app.sc.cache_stats {
-        rows.push(Row::info(
-            "sc_cache",
-            format!(
-                "{} файлов · {:.1} МиБ",
-                stats.files,
-                stats.bytes as f64 / (1024.0 * 1024.0)
-            ),
-        ));
-    }
-    rows.push(Row::action(
-        SettingsAction::ClearScCache,
-        "Очистить кэш SoundCloud",
-    ));
-    rows.push(Row::section("Диагностика"));
+    rows.push(Row::section("Яндекс Музыка и авторизация"));
     rows.push(Row::info(
-        "proxy",
-        format!("Прокси · {}", crate::core::proxy::status()),
+        "account",
+        app.ytm.account.session.profile_label(),
     ));
-    let ms = |value: Option<u128>| value.map_or_else(|| "—".into(), |value| format!("{value} мс"));
-    let (http, decode) = app
-        .audio
-        .open_timings()
-        .map_or((None, None), |(http, decode)| (http, Some(decode)));
-    rows.push(Row::info(
-        "timings",
-        format!(
-            "Resolve {} · HTTP {} · Decode {} · underrun {}",
-            ms(app.resolve_ms),
-            ms(http),
-            ms(decode),
-            app.snapshot.underruns
-        ),
-    ));
-
-    rows.push(Row::section("YouTube Music и авторизация"));
-    if app.ytm.capabilities.checking {
-        rows.push(Row::info("helper", "yt-dlp · проверяю запуск…"));
-    } else if let Some(version) = &app.ytm.capabilities.helper_version {
-        rows.push(Row::info("helper", format!("yt-dlp · {version}")));
-        if let Some(path) = &app.ytm.capabilities.helper_path {
-            rows.push(Row::info(
-                "helper_path",
-                crate::core::diagnostics::redact(&path.display().to_string()),
-            ));
-        }
-    } else {
-        let mut row = Row::action(
-            SettingsAction::InstallHelper,
-            if app.ytm.helper_installing {
-                "yt-dlp · загружается…"
-            } else {
-                "yt-dlp · установить [I]"
-            },
-        );
-        row.pending = app.ytm.helper_installing;
-        rows.push(row);
-        if let Some(message) = app
-            .ytm
-            .helper_error
-            .as_deref()
-            .or(app.ytm.capabilities.probe_error)
-        {
-            rows.push(Row::info("helper_error", message));
-        }
-    }
-    rows.push(Row::info(
-        "js_runtime",
-        app.ytm.capabilities.runtime.as_deref().map_or_else(
-            || {
-                if app.ytm.capabilities.checking {
-                    "JS runtime · проверяю…".to_owned()
-                } else {
-                    "JS runtime · установи Deno или Node, затем перезапусти плеер".to_owned()
-                }
-            },
-            |runtime| format!("JS runtime · {runtime}"),
-        ),
-    ));
-    if app.ytm.capabilities.helper {
-        rows.push(Row::info(
-            "ejs",
-            match app.ytm.capabilities.ejs {
-                Some(true) => "yt-dlp-ejs · найден",
-                Some(false) => "yt-dlp-ejs · не найден",
-                None => "yt-dlp-ejs · не удалось проверить",
-            },
-        ));
-    }
-    rows.push(Row::info("account", app.ytm.account.session.label()));
     for (action, label) in [
         (AccountAction::Device, "Войти по коду"),
-        (AccountAction::BrowserCookies, "Импорт cookies из браузера"),
-        (AccountAction::CookieFile, "Импорт cookies.txt"),
         (AccountAction::Logout, "Выйти"),
     ] {
         let mut row = Row::action(SettingsAction::YtmAccount(action), label);
@@ -398,87 +261,6 @@ fn rows(app: &App) -> Vec<Row> {
     ));
     if let Some(message) = app.ytm.account.status {
         rows.push(Row::info("account_status", message));
-    }
-
-    let eq = app.config.equalizer;
-    rows.push(Row::section("Эквалайзер"));
-    rows.push(Row::action(
-        SettingsAction::EqToggle,
-        format!("Эквалайзер · {}", enabled_label(eq.enabled)),
-    ));
-    rows.push(Row::action(
-        SettingsAction::EqPreset,
-        format!("Пресет · {} [← →]", eq.preset.label()),
-    ));
-    for (band, (label, gain)) in BAND_LABELS.into_iter().zip(eq.gains()).enumerate() {
-        rows.push(Row::action(
-            SettingsAction::EqBand(band),
-            format!("{label} · {gain:+.1} дБ [← →]"),
-        ));
-    }
-    rows.push(Row::action(SettingsAction::EqReset, "Сбросить на Flat"));
-
-    rows.push(Row::section("Фоновое управление"));
-    rows.push(Row::action(
-        SettingsAction::DiscordToggle,
-        format!(
-            "Discord Rich Presence · {}",
-            enabled_label(app.config.discord_rpc_enabled)
-        ),
-    ));
-    rows.push(Row::action(
-        SettingsAction::DiscordClientId,
-        if valid_client_id(&app.config.discord_rpc_client_id) {
-            "Discord Application ID · задан"
-        } else {
-            "Discord Application ID · указать"
-        },
-    ));
-    #[cfg(target_os = "linux")]
-    rows.push(Row::info(
-        "mpris",
-        "В Linux медиаклавиши назначаются в системе (MPRIS)",
-    ));
-    if cfg!(target_os = "macos") {
-        rows.push(Row::info(
-            "terminal_media_keys",
-            "Медиаклавиши доступны в терминалах, которые передают их плееру",
-        ));
-    } else {
-        let hotkey_label = if cfg!(windows) {
-            "Глобальные комбинации"
-        } else {
-            "Глобальные комбинации (Windows)"
-        };
-        rows.push(Row::action(
-            SettingsAction::GlobalHotkeys,
-            format!(
-                "{hotkey_label} · {}",
-                enabled_label(app.config.global_hotkeys_enabled)
-            ),
-        ));
-        for action in HotkeyAction::ALL {
-            rows.push(Row::action(
-                SettingsAction::Hotkey(action),
-                format!("{} · {}", action.label(), action.field(&app.config)),
-            ));
-        }
-    }
-    #[cfg(windows)]
-    {
-        rows.push(Row::action(
-            SettingsAction::TrayEnabled,
-            format!("Значок в трее · {}", enabled_label(app.config.tray_enabled)),
-        ));
-        if app.config.tray_enabled {
-            rows.push(Row::action(
-                SettingsAction::TrayVisibility,
-                "Свернуть в трей [F8, классическая консоль]",
-            ));
-        }
-    }
-    for (index, message) in app.background_diagnostics.iter().enumerate() {
-        rows.push(Row::new(RowId::BackgroundDiagnostic(index), message));
     }
 
     rows.push(Row::section("Интерфейс"));
@@ -506,61 +288,9 @@ fn rows(app: &App) -> Vec<Row> {
                 IconSet::Ascii => "Значки · ASCII [A]",
             },
         ),
-        Row::action(
-            SettingsAction::PlaybackSpeed,
-            format!("Скорость · {:.2}x [< / > / 0]", app.config.playback_speed),
-        ),
-        Row::action(
-            SettingsAction::NormalizeLoudness,
-            format!(
-                "Нормализация громкости · {}",
-                enabled_label(app.config.normalize_loudness)
-            ),
-        ),
-        Row::action(
-            SettingsAction::Crossfade,
-            if app.config.crossfade_secs == 0 {
-                "Плавный переход · выкл".to_string()
-            } else {
-                format!("Плавный переход · {} с", app.config.crossfade_secs)
-            },
-        ),
     ]);
-    rows.push(Row::info(
-        "terminal",
-        format!(
-            "Терминал · {} · Цвет: {}",
-            crate::ui::appearance::detected_terminal(),
-            if app.compatibility_mode() {
-                format!(
-                    "Compat ({})",
-                    crate::ui::appearance::compatibility_reason().unwrap_or("настройка")
-                )
-            } else {
-                "TrueColor".into()
-            }
-        ),
-    ));
-    rows.push(Row::info(
-        "graphics",
-        app.hd_fallback().unwrap_or_else(|| {
-            if app.compatibility_mode() {
-                "Графика · режим совместимости (ASCII)".to_owned()
-            } else {
-                app.graphics.caps().description()
-            }
-        }),
-    ));
-    rows.push(Row::action(
-        SettingsAction::CopyDiagnostics,
-        "Скопировать диагностику (без секретов)",
-    ));
-
+    rows.push(Row::info("graphics", app.graphics.caps().description()));
     rows
-}
-
-fn enabled_label(enabled: bool) -> &'static str {
-    if enabled { "вкл" } else { "выкл" }
 }
 
 pub fn move_focus(app: &mut App, delta: isize, wrap: bool) {
@@ -593,126 +323,15 @@ pub fn activate(app: &mut App, action: SettingsAction) {
         SettingsAction::Close => app.close_settings(),
         SettingsAction::LibraryFolder => app.open_folder_picker(),
         SettingsAction::Device(device) => app.apply_selected_device(device),
-        SettingsAction::RefreshDevices => app.refresh_audio_devices(),
-        SettingsAction::ClearScCache => app.sc_cache_request(true),
-        SettingsAction::ScCacheLimit => {
-            let mut input = TextField::default();
-            input.set(&app.config.sc_cache_limit_mb.to_string());
-            app.settings.edit = Some(SettingsEdit {
-                action,
-                input,
-                error: None,
-            });
-        }
-        SettingsAction::Proxy => {
-            app.settings.edit = Some(SettingsEdit {
-                action,
-                input: TextField::default(),
-                error: None,
-            });
-        }
-
         #[cfg(windows)]
         SettingsAction::OutputMode => app.toggle_output_mode(),
-        SettingsAction::InstallHelper if !app.ytm.capabilities.helper => app.install_yt_dlp(),
-        SettingsAction::InstallHelper => {}
         SettingsAction::YtmAccount(action) => app.ytm_account_action(action),
         SettingsAction::PlayerView => app.cycle_player_view(),
         SettingsAction::Visualizer => app.cycle_visualizer_mode(),
         SettingsAction::CoverMode => app.cycle_cover_mode(),
         SettingsAction::GlyphMode => app.cycle_glyph_palette(),
         SettingsAction::Icons => app.toggle_icon_set(),
-        SettingsAction::GlobalHotkeys => app.toggle_global_hotkeys(),
-        SettingsAction::Hotkey(_) | SettingsAction::DiscordClientId => {
-            let mut input = TextField::default();
-            match action {
-                SettingsAction::Hotkey(hotkey) => input.set(hotkey.field(&app.config)),
-                _ => input.set(&app.config.discord_rpc_client_id),
-            }
-            app.settings.focus = action.clone();
-            app.settings.edit = Some(SettingsEdit {
-                action,
-                input,
-                error: None,
-            });
-        }
-        SettingsAction::EqToggle => {
-            let mut eq = app.config.equalizer;
-            eq.enabled = !eq.enabled;
-            app.apply_equalizer(eq);
-        }
-        SettingsAction::EqBand(_) => app.settings.focus = action,
-        SettingsAction::EqPreset => {
-            app.settings.focus = action;
-            adjust_eq(app, 1);
-        }
-        SettingsAction::EqReset => {
-            let mut eq = app.config.equalizer;
-            eq.preset = EqPreset::Flat;
-            app.apply_equalizer(eq);
-        }
-        SettingsAction::PlaybackSpeed => {
-            let next = if app.config.playback_speed >= 1.95 {
-                0.75
-            } else if (app.config.playback_speed - 1.0).abs() < 0.01 {
-                1.25
-            } else {
-                ((app.config.playback_speed + 0.25) * 4.0).round() / 4.0
-            };
-            app.set_playback_speed(next);
-        }
-        SettingsAction::NormalizeLoudness => app.toggle_normalize_loudness(),
-        SettingsAction::Crossfade => app.cycle_crossfade_secs(),
-        SettingsAction::CopyDiagnostics => app.copy_diagnostics(),
-        SettingsAction::DiscordToggle => app.toggle_discord(),
-        #[cfg(windows)]
-        SettingsAction::TrayEnabled => app.toggle_tray(),
-        #[cfg(windows)]
-        SettingsAction::TrayVisibility => app.tray_toggle_requested = true,
     }
-}
-
-pub fn adjust_eq(app: &mut App, step: i32) {
-    let mut eq = app.config.equalizer;
-    match focused(app) {
-        SettingsAction::EqPreset => eq.preset = eq.preset.cycle(step),
-        SettingsAction::EqBand(band) => eq.adjust(band, step as f32),
-        _ => return,
-    }
-    app.apply_equalizer(eq);
-    app.hitboxes.invalidate();
-}
-
-pub fn handle_edit(app: &mut App, key: KeyEvent) {
-    let Some(mut edit) = app.settings.edit.take() else {
-        return;
-    };
-    match crate::ui::keymap::command_key(key) {
-        Some(KeyCode::Esc) => {}
-        Some(KeyCode::Enter) => {
-            let result = match edit.action {
-                SettingsAction::Proxy => app.set_proxy(edit.input.as_str()),
-                SettingsAction::ScCacheLimit => app.set_sc_cache_limit(edit.input.as_str()),
-                SettingsAction::Hotkey(action) => {
-                    app.set_global_hotkey(action, edit.input.as_str())
-                }
-                _ => app
-                    .set_discord_client_id(edit.input.as_str())
-                    .map_err(str::to_owned),
-            };
-            if let Err(error) = result {
-                edit.error = Some(error);
-                app.settings.edit = Some(edit);
-            }
-        }
-        _ => {
-            if edit.input.handle_key(key) {
-                edit.error = None;
-            }
-            app.settings.edit = Some(edit);
-        }
-    }
-    app.hitboxes.invalidate();
 }
 
 pub fn draw_settings_overlay(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -739,35 +358,6 @@ pub fn draw_settings_overlay(frame: &mut Frame, app: &mut App, area: Rect) {
         .title(" Настройки ")
         .border_style(Style::default().fg(Color::Rgb(115, 135, 160)));
     let viewport = block.inner(popup);
-    if let Some(edit) = app.settings.edit.as_ref() {
-        let (before, after) = edit.input.visible_parts(viewport.width);
-        let value = if edit.action == SettingsAction::Proxy && !edit.input.as_str().is_empty() {
-            "••••••••".into()
-        } else {
-            format!("{before}▌{after}")
-        };
-        let (title, hint) = match edit.action {
-            SettingsAction::Hotkey(action) => (action.label(), "Пример Ctrl+Alt+Space"),
-            SettingsAction::Proxy => ("Адрес прокси", "Пусто · использовать переменные окружения"),
-            SettingsAction::ScCacheLimit => ("Лимит кэша SoundCloud", "Размер в МиБ"),
-            _ => (
-                "Discord Application ID",
-                "ID из Discord Developer Portal · пусто для сброса",
-            ),
-        };
-        let mut lines = vec![
-            title.to_owned(),
-            value,
-            format!("{hint} · Enter сохранить · Esc отменить"),
-        ];
-        if let Some(error) = &edit.error {
-            lines.push(error.clone());
-        }
-        frame.render_widget(Clear, popup);
-        frame.render_widget(block, popup);
-        frame.render_widget(Paragraph::new(lines.join("\n")), viewport);
-        return;
-    }
     app.settings.viewport_height = viewport.height.into();
     let start = app.settings.first_row(&rows);
     let bottom = start + usize::from(viewport.height);
@@ -876,51 +466,6 @@ mod tests {
     }
 
     #[test]
-    fn background_settings_match_platform_media_controls() {
-        let (app, _commands, _events) = App::for_test(AppConfig::default());
-        let rows = rows(&app);
-        assert_eq!(
-            rows.iter()
-                .any(|row| row.id == RowId::Info("terminal_media_keys")),
-            cfg!(target_os = "macos")
-        );
-        assert_eq!(
-            rows.iter()
-                .any(|row| row.action_id() == Some(&SettingsAction::GlobalHotkeys)),
-            !cfg!(target_os = "macos")
-        );
-        assert_eq!(
-            rows.iter().any(|row| row.id == RowId::Info("mpris")),
-            cfg!(target_os = "linux")
-        );
-    }
-
-    #[test]
-    fn hotkey_editor_rejects_duplicates_and_saves_normalized_text() {
-        let (mut app, _commands, _events) = App::for_test(AppConfig::default());
-        app.show_settings = true;
-        let action = SettingsAction::Hotkey(HotkeyAction::Previous);
-        activate(&mut app, action.clone());
-        app.settings.edit.as_mut().unwrap().input.clear();
-        handle_event(&mut app, Event::Paste("alt + ctrl + right".into()));
-        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        let edit = app.settings.edit.as_mut().unwrap();
-        assert!(edit.error.is_some());
-        assert_eq!(app.config.hotkey_previous, "Ctrl+Alt+Left");
-        edit.input.clear();
-        handle_event(&mut app, Event::Paste("win+ctrl+f7".into()));
-        key(&mut app, KeyCode::Enter, KeyModifiers::NONE);
-        assert_eq!(app.config.hotkey_previous, "Ctrl+Super+F7");
-        assert!(app.settings.edit.is_none());
-        if rows(&app)
-            .iter()
-            .any(|row| row.action_id() == Some(&action))
-        {
-            assert_eq!(focused(&app), action);
-        }
-    }
-
-    #[test]
     fn tab_arrows_and_russian_keys_focus_stable_rows_and_scroll_them_into_view() {
         let (mut app, _commands, _events) = App::for_test(AppConfig::default());
         app.show_settings = true;
@@ -945,7 +490,7 @@ mod tests {
 
         key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
         key(&mut app, KeyCode::BackTab, KeyModifiers::SHIFT);
-        assert_eq!(focused(&app), SettingsAction::CopyDiagnostics);
+        assert_eq!(focused(&app), SettingsAction::Icons);
         terminal.draw(|frame| draw_ui(frame, &mut app)).unwrap();
         let rows_before = rows(&app);
         let stable_top = app.settings.top.clone().unwrap();
@@ -957,7 +502,7 @@ mod tests {
             rows_after[app.settings.first_row(&rows_after)].id,
             stable_top
         );
-        assert_eq!(focused(&app), SettingsAction::CopyDiagnostics);
+        assert_eq!(focused(&app), SettingsAction::Icons);
     }
 
     #[test]

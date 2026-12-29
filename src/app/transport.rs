@@ -1,58 +1,31 @@
 use super::App;
-use crate::core::audio::decode::DecodeError;
 use crate::core::queue::{
     QueueEntry, QueueEntryId, QueueSource, QueueTransition, RadioContinuation, ResolveKey,
 };
-use crate::core::stream::http_source::HttpOpenOptions;
-use crate::core::stream::youtube::{CancelOnDrop, ResolveRequest, ResolveResponse, ResolvedSource};
+use crate::core::stream::http_source::EXPIRED_URL;
+use crate::core::stream::yandex::{
+    ResolveRequest, ResolveResponse, ResolvedSource, cached_resolved, invalidate_resolved,
+};
 use crate::core::types::*;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 const PREFETCH_TTL: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Copy)]
-pub(super) struct OpenIntent {
-    pub(super) autoplay: bool,
-    pub(super) resume_ms: Option<u64>,
-}
-
-struct ResolveJob {
-    key: ResolveKey,
-    _cancel: CancelOnDrop,
-    started: Instant,
-}
-
-struct CurrentResolve {
-    job: ResolveJob,
-    // A next-track job can become current across one queue revision.
-    queue_revision: u64,
-    intent: OpenIntent,
-}
-
-impl CurrentResolve {
-    fn uses_prefetch_lane(&self) -> bool {
-        self.job.key.queue_revision != self.queue_revision
-    }
-}
-
-enum NextSource {
-    Ready(Box<ResolvedSource>),
-    Resolving(ResolveJob),
+struct OpenIntent {
+    autoplay: bool,
+    resume_ms: Option<u64>,
 }
 
 #[derive(Default)]
 pub(super) struct Transport {
     active_open: Option<(RequestId, QueueEntryId)>,
-    opened_entry: Option<QueueEntryId>,
-    resolving: Option<CurrentResolve>,
-    prefetch: Option<ResolveJob>,
+    resolving: Option<(ResolveKey, OpenIntent)>,
+    prefetch: Option<ResolveKey>,
     prefetched: Option<(ResolveKey, ResolvedSource, Instant)>,
     primed: Option<QueueTransition>,
     retried: bool,
     pending_seek: Option<RequestId>,
-    open_cancel: Option<CancelOnDrop>,
-    opening_source: Option<ResolvedSource>,
-    pause_requested: Option<bool>,
 }
 
 impl App {
@@ -74,7 +47,7 @@ impl App {
             self.loaded_art_track = None;
             self.cover = crate::core::art::CoverRenderer::new();
             self.graphics.invalidate();
-            self.audio.stop();
+            let _ = self.audio.cmd_tx.send(AudioCommand::Stop);
         }
     }
 
@@ -86,7 +59,7 @@ impl App {
         self.start_queue(entries, start, ordered, None, false);
     }
 
-    pub(super) fn start_queue(
+    pub(crate) fn start_queue(
         &mut self,
         entries: Vec<(TrackId, QueueSource)>,
         start: usize,
@@ -97,25 +70,19 @@ impl App {
         if start >= entries.len() {
             return;
         }
-        self.ym_wave_feedback("skip");
-        self.ym_leave_wave();
-        let wave = mix
-            && entries
-                .get(start)
-                .is_some_and(|(_, source)| matches!(source, QueueSource::Yandex(_)));
-        self.ym.playing_wave = wave;
         self.revoke_prime();
         self.queue
             .replace(entries, start, self.config.shuffle && !ordered);
         self.queue.continuation = continuation;
-        self.queue.is_mix = mix && !wave;
+        self.queue.is_mix = mix;
+        self.fusion.smart_active = false;
+        self.fusion.smart_attempt = None;
         self.ytm.reset_mix();
         self.audio.set_queue_revision(self.queue.revision);
         if matches!(
             self.queue.current().map(|entry| &entry.source),
             Some(QueueSource::Radio(_))
         ) {
-            self.audio.cancel_radio();
             self.send_prime(None, None);
         }
         self.open_current(None);
@@ -128,48 +95,77 @@ impl App {
         });
     }
 
-    pub(super) fn send_playable(
-        &mut self,
-        entry: &QueueEntry,
-        playable: Playable,
-        intent: OpenIntent,
-    ) {
+    fn send_playable(&mut self, entry: &QueueEntry, playable: Playable, intent: OpenIntent) {
         let request_id = self.alloc_req();
         self.transport.active_open = Some((request_id, entry.id));
-        self.transport.pause_requested = (!intent.autoplay).then_some(true);
-        let stream_open =
-            self.transport
-                .open_cancel
-                .as_ref()
-                .map(|cancel| HttpOpenOptions {
-                    cancel: cancel.flag(),
-                    retry_initial_403: self.transport.opening_source.as_ref().is_some_and(
-                        |source| source.fetched_at.elapsed() < Duration::from_secs(60),
-                    ),
-                });
-        self.audio.open(
+        let _ = self.audio.cmd_tx.send(AudioCommand::Open {
             playable,
-            intent.autoplay,
-            intent.resume_ms,
+            autoplay: intent.autoplay,
+            resume_ms: intent.resume_ms,
             request_id,
-            stream_open,
-        );
+        });
     }
 
-    fn open_current(&mut self, prepared: Option<NextSource>) {
+    pub(crate) fn start_history(&mut self, r: crate::fusion::Record) {
+        self.start_queue(vec![(r.id, r.source)], 0, true, None, false);
+    }
+    pub(crate) fn resume_entries(
+        &mut self,
+        entries: Vec<crate::fusion::Record>,
+        index: usize,
+        ms: u64,
+        play: bool,
+        mix: bool,
+    ) {
+        if index >= entries.len() {
+            return;
+        }
+        self.revoke_prime();
+        self.queue.replace(
+            entries.iter().map(|r| (r.id, r.source.clone())).collect(),
+            index,
+            false,
+        );
+        self.queue.restore_flags(&entries);
+        self.queue.is_mix = mix;
+        self.ytm.reset_mix();
+        self.audio.set_queue_revision(self.queue.revision);
+        let live = matches!(entries[index].source, QueueSource::Radio(_));
+        self.open_with(
+            None,
+            OpenIntent {
+                autoplay: play,
+                resume_ms: (!live && ms > 0).then_some(ms),
+            },
+        );
+    }
+    pub(crate) fn reprime_fusion(&mut self) {
+        self.revoke_prime();
+        self.send_prime(None, None);
+        self.queue.revision += 1;
+        self.audio.set_queue_revision(self.queue.revision);
+        self.reset_queue_requests()
+    }
+    fn open_current(&mut self, prepared: Option<ResolvedSource>) {
+        self.open_with(
+            prepared,
+            OpenIntent {
+                autoplay: true,
+                resume_ms: None,
+            },
+        )
+    }
+    fn open_with(&mut self, prepared: Option<ResolvedSource>, intent: OpenIntent) {
         self.transport = Transport::default();
         let Some(entry) = self.queue.current().cloned() else {
             return;
         };
         self.pending_stream_meta = None;
-        let intent = OpenIntent {
-            autoplay: true,
-            resume_ms: None,
-        };
+
         match &entry.source {
-            QueueSource::Local | QueueSource::ImportedLocal(_) => {
+            QueueSource::Local => {
                 self.select_track_in_list(entry.track_id);
-                if let Some(playable) = self.queued_local(&entry).map(Playable::from) {
+                if let Some(playable) = self.local_track(entry.track_id).map(Playable::from) {
                     self.send_playable(&entry, playable, intent);
                 }
             }
@@ -178,46 +174,15 @@ impl App {
                 self.pending_stream_meta = Some(meta.as_ref().clone());
                 self.send_playable(&entry, playable, intent);
             }
-            QueueSource::Ytm(item) => {
-                self.ytm.playback_error = None;
-                match prepared {
-                    Some(NextSource::Ready(source)) => self.open_resolved(&entry, *source, intent),
-                    Some(NextSource::Resolving(job)) => {
-                        self.set_status(format!("Загрузка потока: {}…", item.title));
-                        self.transport.resolving = Some(CurrentResolve {
-                            job,
-                            queue_revision: self.queue.revision,
-                            intent,
-                        });
-                    }
-                    None => self.resolve_current(&entry, intent),
+            QueueSource::Ytm(_) => {
+                if let Some(resolved) = prepared {
+                    self.open_resolved(&entry, resolved, intent);
+                } else {
+                    self.resolve_current(&entry, intent);
                 }
-            }
-            QueueSource::Yandex(item) => {
-                self.resolve_ym_current(entry.id, item, intent);
-            }
-            QueueSource::SoundCloud(item) => {
-                self.resolve_sc_current(entry.id, item, intent);
-            }
-            QueueSource::Spotify(item) => {
-                let meta = item.to_track_meta();
-                let playable = Playable::from(&meta);
-                self.pending_stream_meta = Some(meta);
-                self.send_playable(&entry, playable, intent);
-            }
-            QueueSource::Vk(item) => {
-                self.resolve_vk_current(entry.id, item, intent);
             }
         }
         self.prefetch_mix();
-    }
-
-    fn queued_local<'a>(&'a self, entry: &'a QueueEntry) -> Option<&'a TrackMeta> {
-        match &entry.source {
-            QueueSource::Local => self.local_track(entry.track_id),
-            QueueSource::ImportedLocal(meta) => Some(meta),
-            _ => None,
-        }
     }
 
     fn resolve_key(&mut self, entry_id: QueueEntryId) -> ResolveKey {
@@ -235,10 +200,8 @@ impl App {
         };
         let force_refresh = self.transport.retried;
         if !force_refresh {
-            if matches!(
-                self.ytm.account.session,
-                crate::core::ytm::session::Session::Guest
-            ) && let Some(resolved) = self.ytm.resolved_cache.get(&item.id, SystemTime::now())
+            if self.ytm.account.session.guest()
+                && let Some(resolved) = cached_resolved(&item.id)
             {
                 self.transport.resolving = None;
                 self.open_resolved(entry, resolved, intent);
@@ -247,19 +210,8 @@ impl App {
             self.set_status(format!("Загрузка потока: {}…", item.title));
         }
         let key = self.resolve_key(entry.id);
-        let cancel = CancelOnDrop::default();
-        let flag = cancel.flag();
-        self.transport.open_cancel = None;
         self.transport.active_open = None;
-        self.transport.resolving = Some(CurrentResolve {
-            job: ResolveJob {
-                key,
-                _cancel: cancel,
-                started: Instant::now(),
-            },
-            queue_revision: self.queue.revision,
-            intent,
-        });
+        self.transport.resolving = Some((key, intent));
         if self
             .resolve_tx
             .try_send(ResolveRequest {
@@ -267,36 +219,37 @@ impl App {
                 key,
                 item: item.clone(),
                 force_refresh,
-                cancel: flag,
             })
             .is_err()
         {
             self.transport.resolving = None;
-            self.playback_error("Resolver YouTube занят. Повтори запуск трека");
+            self.playback_error("Resolver Яндекс занят. Повтори запуск трека");
         }
     }
 
     fn open_resolved(&mut self, entry: &QueueEntry, resolved: ResolvedSource, intent: OpenIntent) {
-        self.transport.opening_source = Some(resolved.clone());
-        self.transport.open_cancel = Some(CancelOnDrop::default());
+        let meta = Self::resolved_meta(entry.track_id, resolved);
+        let playable = Playable::from(&meta);
+        self.pending_stream_meta = Some(meta);
+        self.send_playable(entry, playable, intent);
+    }
+    fn resolved_meta(id: TrackId, resolved: ResolvedSource) -> TrackMeta {
         let ResolvedSource {
             item,
             source,
             duration_ms,
-            ..
         } = resolved;
         let container = match &source {
             TrackSource::HttpVod { ext, .. } => ext.clone(),
             _ => String::new(),
         };
-        let meta = TrackMeta {
-            id: entry.track_id,
+        TrackMeta {
+            id,
             source,
             file_name: item.title.clone(),
             title: item.title,
             artist: item.artist,
-            album: "YouTube Music".into(),
-            year: None,
+            album: "Яндекс Музыка".into(),
             album_artist: None,
             track_number: None,
             disc_number: None,
@@ -311,20 +264,21 @@ impl App {
             mtime_secs: 0,
             first_seen_secs: 0,
             search_haystack: String::new(),
-        };
-        let playable = Playable::from(&meta);
-        self.pending_stream_meta = Some(meta);
-        self.send_playable(entry, playable, intent);
+        }
     }
 
     pub(super) fn handle_resolve(&mut self, response: ResolveResponse) {
         let key = response.key;
-        if key.session_generation != self.ytm.session_generation {
+        if key.queue_revision != self.queue.revision
+            || key.session_generation != self.ytm.session_generation
+        {
             return;
         }
-        if let Some(pending) = self.transport.resolving.as_ref().filter(|pending| {
-            pending.job.key == key && pending.queue_revision == self.queue.revision
-        }) {
+        if let Some((_, intent)) = self
+            .transport
+            .resolving
+            .filter(|(pending, _)| *pending == key)
+        {
             let Some(entry) = self
                 .queue
                 .current()
@@ -333,30 +287,12 @@ impl App {
             else {
                 return;
             };
-            let intent = pending.intent;
-            self.resolve_ms = Some(pending.job.started.elapsed().as_millis());
-            let was_prefetch = pending.uses_prefetch_lane();
             self.transport.resolving = None;
-            if was_prefetch
-                && !response
-                    .result
-                    .as_ref()
-                    .is_ok_and(ResolvedSource::url_is_fresh)
-            {
-                self.resolve_current(&entry, intent);
-            } else {
-                match response.result {
-                    Ok(resolved) => self.open_resolved(&entry, resolved, intent),
-                    Err(message) => self.playback_error(&message),
-                }
+            match response.result {
+                Ok(resolved) => self.open_resolved(&entry, resolved, intent),
+                Err(message) => self.playback_error(&message),
             }
-        } else if key.queue_revision == self.queue.revision
-            && self
-                .transport
-                .prefetch
-                .as_ref()
-                .is_some_and(|job| job.key == key)
-        {
+        } else if self.transport.prefetch == Some(key) {
             self.transport.prefetch = None;
             if self
                 .queue
@@ -366,13 +302,24 @@ impl App {
                 == Some(key.entry_id)
                 && let Ok(resolved) = response.result
             {
+                if !self.ends_here()
+                    && (self.studio.opts.fade != 0 || self.studio.opts.weak)
+                    && let Some(pos) = self.queue.next(self.config.repeat, true)
+                    && let Some(next) = self.queue.entry(pos)
+                {
+                    let playable =
+                        Playable::from(&Self::resolved_meta(next.track_id, resolved.clone()));
+                    let tr = self.queue.transition(pos, key.request_id);
+                    self.transport.primed = tr;
+                    self.send_prime(Some(playable), tr);
+                }
                 self.transport.prefetched = Some((key, resolved, Instant::now()));
             }
         }
     }
 
     fn playback_error(&mut self, message: &str) {
-        self.ytm.playback_error = Some(crate::core::diagnostics::redact(message));
+        self.ytm.playback_error = Some(message.into());
         self.set_status(message);
     }
 
@@ -415,17 +362,6 @@ impl App {
 
     pub(super) fn handle_opened(&mut self, request_id: RequestId) {
         if self.current_audio_request(request_id) {
-            self.transport.opened_entry = self.transport.active_open.map(|(_, entry)| entry);
-            self.ym_wave_feedback("trackStarted");
-            self.transport.open_cancel = None;
-            if let Some(resolved) = self.transport.opening_source.take()
-                && matches!(
-                    self.ytm.account.session,
-                    crate::core::ytm::session::Session::Guest
-                )
-            {
-                self.ytm.resolved_cache.insert(&resolved, SystemTime::now());
-            }
             if let Some(meta) = self.pending_stream_meta.take() {
                 self.stream_now_playing = Some(meta);
             }
@@ -433,17 +369,13 @@ impl App {
         }
     }
 
-    pub fn ytm_audio_waiting(&self) -> bool {
-        self.transport.opening_source.is_some()
-    }
-
-    pub(super) fn handle_source_failed(
+    pub(super) fn handle_source_retry(
         &mut self,
-        error: DecodeError,
         request_id: RequestId,
         track_id: TrackId,
         position_ms: u64,
         autoplay: bool,
+        network: bool,
     ) {
         if !self.current_audio_request(request_id) {
             return;
@@ -451,47 +383,36 @@ impl App {
         let Some(entry) = self
             .queue
             .current()
-            .filter(|entry| entry.track_id == track_id)
+            .filter(|entry| {
+                entry.track_id == track_id && matches!(entry.source, QueueSource::Ytm(_))
+            })
             .cloned()
         else {
             return;
         };
-        if !matches!(entry.source, QueueSource::Ytm(_)) {
-            if self.transport.opened_entry.is_none() {
-                self.transport.active_open = None;
-                self.transport.pause_requested = None;
-                self.pending_stream_meta = None;
-            }
-            self.set_status(error.to_string());
-            return;
+        self.transport.prefetch = None;
+        self.transport.prefetched = None;
+        if let QueueSource::Ytm(item) = &entry.source {
+            invalidate_resolved(&item.id);
         }
-        self.transport.open_cancel = None;
-        self.transport.pending_seek = None;
-        let opening = self.transport.opening_source.take();
-        if let DecodeError::Http(kind) = &error
-            && kind.rejects_url()
-        {
-            if let Some(source) = opening
-                .as_ref()
-                .map(|resolved| &resolved.source)
-                .or_else(|| self.stream_now_playing.as_ref().map(|meta| &meta.source))
-                && let QueueSource::Ytm(item) = &entry.source
-            {
-                self.ytm.resolved_cache.invalidate(&item.id, source);
-            }
-            self.transport.prefetch = None;
-            self.transport.prefetched = None;
+        if network {
+            self.fusion.plus.retries = self.fusion.plus.retries.saturating_add(1);
         }
-        if self.transport.retried
-            || !matches!(&error, DecodeError::Http(kind) if kind.needs_refresh())
-        {
+        if self.transport.retried {
             self.transport.active_open = None;
-            self.transport.pause_requested = None;
-            self.playback_error(&error.to_string());
+            self.playback_error(if network {
+                crate::core::stream::http_source::STREAM_NETWORK
+            } else {
+                EXPIRED_URL
+            });
             return;
         }
         self.transport.retried = true;
-        self.set_status("Обновляю ссылку на аудио…");
+        self.set_status(if network {
+            "Сервер аудио не ответил. Пробую MP3 по новой ссылке…"
+        } else {
+            "Обновляю ссылку на аудио…"
+        });
         self.resolve_current(
             &entry,
             OpenIntent {
@@ -501,32 +422,81 @@ impl App {
         );
     }
 
-    pub(super) fn prime_next_track(&mut self) {
-        // The prefetch worker keeps only its newest pending job. A mix-page update
-        // must not supersede the current track while it still uses that worker.
-        if self
-            .transport
-            .resolving
-            .as_ref()
-            .is_some_and(CurrentResolve::uses_prefetch_lane)
+    pub fn enqueue_selected(&mut self, next: bool) {
+        use crate::core::types::SourceTab;
+        use crate::core::ytm::model::YtmItem;
+        let selection = match self.active_tab {
+            SourceTab::Local => self
+                .local_rows
+                .get(self.selected_idx)
+                .and_then(|row| row.track)
+                .map(|id| (id, QueueSource::Local)),
+            SourceTab::Yandex => match self.action_item() {
+                Some(YtmItem::Track { item, .. }) => Some((
+                    crate::core::queue::ytm_track_id(&item.id),
+                    QueueSource::Ytm(item),
+                )),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some((id, source)) = selection else {
+            self.set_status("Выбери трек");
+            return;
+        };
+        self.enqueue_record(id, source, next)
+    }
+    pub(crate) fn enqueue_record(&mut self, id: TrackId, source: QueueSource, next: bool) {
+        if self.queue.current().is_none() {
+            self.start_queue(vec![(id, source)], 0, true, None, false);
+            self.set_status("Очередь начата с выбранного трека");
+            return;
+        }
+        // A prepared transition can already be owned by the audio callback.
+        self.revoke_prime();
+        let resolving = self.transport.resolving.take();
+        self.send_prime(None, None);
+        self.transport.prefetch = None;
+        self.transport.prefetched = None;
+        self.queue.enqueue(id, source, next);
+        self.queue.revision += 1;
+        self.audio.set_queue_revision(self.queue.revision);
+        if let Some((old, intent)) = resolving
+            && let Some(entry) = self
+                .queue
+                .current()
+                .filter(|e| e.id == old.entry_id)
+                .cloned()
         {
+            self.resolve_current(&entry, intent);
+        }
+        self.prime_next_track();
+        self.set_status(if next {
+            "Трек сыграет следующим"
+        } else {
+            "Трек добавлен в конец очереди"
+        });
+    }
+
+    pub(super) fn prime_next_track(&mut self) {
+        if self.ends_here() {
+            self.send_prime(None, None);
             return;
         }
         let next = self.queue.next(self.config.repeat, true);
         let entry = next.and_then(|pos| self.queue.entry(pos)).cloned();
         match entry {
-            Some(
-                entry @ QueueEntry {
-                    source: QueueSource::Local | QueueSource::ImportedLocal(_),
-                    ..
-                },
-            ) => {
+            Some(QueueEntry {
+                track_id,
+                source: QueueSource::Local,
+                ..
+            }) => {
                 if self.transport.primed.is_some_and(|primed| {
                     next.and_then(|pos| self.queue.transition(pos, primed.token)) == Some(primed)
                 }) {
                     return;
                 }
-                let playable = self.queued_local(&entry).map(Playable::from);
+                let playable = self.local_track(track_id).map(Playable::from);
                 let token = self.alloc_req();
                 let transition = next.and_then(|pos| self.queue.transition(pos, token));
                 self.transport.primed = transition;
@@ -540,8 +510,7 @@ impl App {
                 if self
                     .transport
                     .prefetch
-                    .as_ref()
-                    .is_some_and(|job| job.key.entry_id == id)
+                    .is_some_and(|key| key.entry_id == id)
                     || self
                         .transport
                         .prefetched
@@ -555,16 +524,6 @@ impl App {
                     return;
                 }
                 let key = self.resolve_key(id);
-                if matches!(
-                    self.ytm.account.session,
-                    crate::core::ytm::session::Session::Guest
-                ) && let Some(resolved) =
-                    self.ytm.resolved_cache.get(&item.id, SystemTime::now())
-                {
-                    self.transport.prefetched = Some((key, resolved, Instant::now()));
-                    return;
-                }
-                let cancel = CancelOnDrop::default();
                 if self
                     .prefetch_tx
                     .try_send(ResolveRequest {
@@ -572,15 +531,10 @@ impl App {
                         key,
                         item,
                         force_refresh: false,
-                        cancel: cancel.flag(),
                     })
                     .is_ok()
                 {
-                    self.transport.prefetch = Some(ResolveJob {
-                        key,
-                        _cancel: cancel,
-                        started: Instant::now(),
-                    });
+                    self.transport.prefetch = Some(key);
                 }
             }
             _ => {
@@ -613,8 +567,13 @@ impl App {
         if let Some((request_id, _)) = self.transport.active_open {
             self.transport.active_open = Some((request_id, entry.id));
         }
-        self.transport.opened_entry = Some(entry.id);
+        if let Some((key, resolved, _)) = self.transport.prefetched.take()
+            && key.entry_id == entry.id
+        {
+            self.stream_now_playing = Some(Self::resolved_meta(track_id, resolved));
+        }
         self.queue.move_to(pos);
+        self.count_finished_track();
         self.transport.primed = None;
         self.select_track_in_list(track_id);
         true
@@ -636,34 +595,50 @@ impl App {
         self.transport.primed = None;
     }
 
-    fn advance_to(&mut self, position: usize) {
+    pub fn edit_queue(&mut self, from: usize, to: Option<usize>) {
+        if self.queue.entry(from).is_none() {
+            return;
+        }
+        self.revoke_prime();
+        let removing_current = to.is_none() && self.queue.position() == Some(from);
+        self.queue.edit(from, to);
+        self.audio.set_queue_revision(self.queue.revision);
+        if removing_current {
+            self.transport = Transport::default();
+            let _ = self.audio.cmd_tx.send(AudioCommand::Stop);
+            if self.queue.current().is_some() {
+                self.open_current(None)
+            }
+        } else {
+            self.reset_queue_requests()
+        }
+    }
+    pub fn studio_sync(&mut self) {
+        let s = &self.studio.opts;
+        let _ = self
+            .audio
+            .cmd_tx
+            .send(AudioCommand::Studio(s.bands, s.fade));
+        if self.transport.active_open.is_some() {
+            self.refresh_prime_after_output_change();
+        }
+    }
+    pub fn advance_to(&mut self, position: usize) {
         let Some(entry) = self.queue.move_to(position) else {
             return;
-        };
-        let matches_entry = |key: &ResolveKey| {
-            key.entry_id == entry.id
-                && key.queue_revision == self.queue.revision
-                && key.session_generation == self.ytm.session_generation
         };
         let prepared = self
             .transport
             .prefetched
             .take()
             .filter(|(key, resolved, time)| {
-                matches_entry(key) && time.elapsed() < PREFETCH_TTL && resolved.url_is_fresh()
+                key.entry_id == entry.id
+                    && key.queue_revision == self.queue.revision
+                    && key.session_generation == self.ytm.session_generation
+                    && time.elapsed() < PREFETCH_TTL
+                    && resolved.url_is_fresh()
             })
-            .map(|(_, resolved, _)| NextSource::Ready(Box::new(resolved)))
-            .or_else(|| {
-                self.transport
-                    .prefetch
-                    .take()
-                    .filter(|job| {
-                        matches_entry(&job.key)
-                            && job.started.elapsed() < PREFETCH_TTL
-                            && !job._cancel.is_cancelled()
-                    })
-                    .map(NextSource::Resolving)
-            });
+            .map(|(_, resolved, _)| resolved);
         self.queue.revision += 1;
         self.audio.set_queue_revision(self.queue.revision);
         self.open_current(prepared);
@@ -682,11 +657,15 @@ impl App {
     }
 
     pub(super) fn handle_track_ended(&mut self) {
-        self.ym_wave_feedback("trackFinished");
+        if self.ends_here() {
+            self.finish_sleep();
+            return;
+        }
+        self.count_finished_track();
         self.revoke_prime();
         if let Some(pos) = self.queue.next(self.config.repeat, true) {
             self.advance_to(pos);
-        } else if !self.ym_wait_for_wave() {
+        } else {
             self.queue.revision += 1;
             self.wait_for_mix();
         }
@@ -697,11 +676,10 @@ impl App {
             self.play_current_tab_selection();
             return;
         }
-        self.ym_wave_feedback("skip");
         self.revoke_prime();
         if let Some(pos) = self.queue.next(self.config.repeat, false) {
             self.advance_to(pos);
-        } else if !self.ym_wait_for_wave() {
+        } else {
             self.queue.revision += 1;
             self.reset_queue_requests();
         }
@@ -718,9 +696,12 @@ impl App {
             self.seek_to_ms(0);
             return;
         }
+        self.previous_song();
+    }
+
+    pub fn previous_song(&mut self) {
         self.revoke_prime();
         if let Some(pos) = self.queue.previous() {
-            self.ym_wave_feedback("skip");
             self.advance_to(pos);
         } else {
             self.queue.revision += 1;
@@ -731,10 +712,10 @@ impl App {
     pub(super) fn reset_queue_requests(&mut self) {
         self.transport.prefetch = None;
         self.transport.prefetched = None;
-        if let Some(pending) = self.transport.resolving.take()
+        if let Some((_, intent)) = self.transport.resolving.take()
             && let Some(entry) = self.queue.current().cloned()
         {
-            self.resolve_current(&entry, pending.intent);
+            self.resolve_current(&entry, intent);
         } else if self.transport.active_open.is_some() {
             self.prime_next_track();
         }
@@ -745,37 +726,6 @@ impl App {
             return;
         }
         self.revoke_prime();
-        self.send_seek(target_ms);
-    }
-
-    pub(super) fn media_entry(&self) -> Option<&QueueEntry> {
-        self.queue.current().filter(|entry| {
-            self.transport.opened_entry == Some(entry.id)
-                && self.snapshot.track_id == Some(entry.track_id)
-        })
-    }
-
-    pub(super) fn seek_for_media(&mut self, track_id: &str, position_ms: u64) {
-        if !self
-            .media_snapshot()
-            .accepts_position(track_id, position_ms)
-        {
-            return;
-        }
-        self.revoke_prime();
-        // The callback may have just consumed the gapless transition.
-        if self
-            .media_snapshot()
-            .accepts_position(track_id, position_ms)
-        {
-            self.send_seek(position_ms);
-        } else {
-            self.queue.revision += 1;
-            self.reset_queue_requests();
-        }
-    }
-
-    fn send_seek(&mut self, target_ms: u64) {
         self.queue.revision += 1;
         self.transport.prefetch = None;
         self.transport.prefetched = None;
@@ -787,67 +737,11 @@ impl App {
         });
     }
 
-    pub(super) fn handle_seek_completed(&mut self, request_id: RequestId, actual_ms: u64) {
+    pub(super) fn handle_seek_completed(&mut self, request_id: RequestId) {
         if self.transport.pending_seek == Some(request_id) {
             self.transport.pending_seek = None;
-            self.snapshot.position_ms = actual_ms;
-            self.media_seek_serial += 1;
             self.prime_next_track();
         }
-    }
-
-    pub(super) fn refresh_pause_request(&mut self) {
-        let confirmed = match self.snapshot.state {
-            TransportState::Playing => Some(false),
-            TransportState::Paused => Some(true),
-            _ => None,
-        };
-        if self.transport.pause_requested == confirmed {
-            self.transport.pause_requested = None;
-        }
-    }
-
-    pub(super) fn control_pause(&mut self, paused: Option<bool>) {
-        if let Some(pending) = &mut self.transport.resolving {
-            pending.intent.autoplay = paused.map_or(!pending.intent.autoplay, |paused| !paused);
-            return;
-        }
-        let opening = self.transport.active_open.is_some() && self.transport.opened_entry.is_none();
-        let currently_paused = match self.snapshot.state {
-            _ if opening => Some(false),
-            TransportState::Playing => Some(false),
-            TransportState::Paused => Some(true),
-            _ => None,
-        }
-        .map(|confirmed| self.transport.pause_requested.unwrap_or(confirmed));
-        if let Some(currently_paused) = currently_paused {
-            let desired = paused.unwrap_or(!currently_paused);
-            if desired != currently_paused
-                && self
-                    .audio
-                    .cmd_tx
-                    .send(AudioCommand::SetPaused(desired))
-                    .is_ok()
-            {
-                self.transport.pause_requested = Some(desired);
-            }
-        } else if self.snapshot.state == TransportState::Stopped
-            && (paused.is_none() || (paused == Some(false) && self.media_snapshot().can_play))
-        {
-            self.play_or_restart_queue();
-        }
-    }
-
-    pub(super) fn stop_from_media(&mut self) {
-        self.ym_wave_feedback("skip");
-        self.ym_leave_wave();
-        self.revoke_prime();
-        self.queue.revision += 1;
-        self.ytm.reset_mix();
-        self.transport = Transport::default();
-        self.pending_stream_meta = None;
-        self.snapshot.state = TransportState::Stopped;
-        self.audio.stop();
     }
 
     pub(super) fn refresh_prime_after_output_change(&mut self) {
@@ -885,9 +779,7 @@ mod tests {
     use crate::config::AppConfig;
     use crate::core::audio::AudioEngine;
     use crate::core::library::tests::TestLibrary;
-    use crate::core::media_controls::{Command, PlaybackStatus, WindowAction};
     use crate::core::queue::ytm_track_id;
-    use crate::core::stream::http_source::HttpAudioError;
     use crate::core::stream::http_source::tests::{Server, range, ranged_response, response};
     use crossbeam_channel::{Receiver, bounded};
 
@@ -896,7 +788,7 @@ mod tests {
             ytm_track_id(id),
             QueueSource::Ytm(YtTrackItem {
                 id: id.into(),
-                webpage_url: format!("https://music.youtube.com/watch?v={id}"),
+                webpage_url: format!("https://music.yandex.ru/track/{id}"),
                 title: id.into(),
                 artist: "Artist".into(),
                 duration_ms: None,
@@ -910,8 +802,9 @@ mod tests {
             key: request.key,
             result: Ok(ResolvedSource {
                 item: request.item,
-                fetched_at: Instant::now(),
                 source: TrackSource::HttpVod {
+                    backup: None,
+                    recovery: request.force_refresh,
                     url: url.into(),
                     ext: "wav".into(),
                     headers: vec![],
@@ -943,188 +836,22 @@ mod tests {
         (request_id, playable.track_id)
     }
 
-    fn playing_snapshot(app: &mut App, track_id: TrackId) {
-        app.snapshot.track_id = Some(track_id);
-        app.snapshot.state = TransportState::Playing;
-        app.snapshot.duration_ms = Some(12_000);
-        app.snapshot.position_ms = 1_234;
-        app.snapshot.seekable = true;
-    }
-
     #[test]
-    fn media_commands_dispatch_transport_window_actions_and_quit() {
-        let fixture = TestLibrary::new();
-        let first = fixture.track("first.mp3");
-        let second = fixture.track("second.mp3");
-        let (mut app, audio, _) = App::for_test(AppConfig::default());
-        app.tracks_by_id.insert(first.id, first.clone());
-        app.tracks_by_id.insert(second.id, second.clone());
-        app.start_local_queue(vec![first.id, second.id], 0, true);
-        opened(&mut app, &audio);
-        audio.try_iter().for_each(drop);
-        playing_snapshot(&mut app, first.id);
-
-        app.media_command(Command::Play);
-        assert!(audio.is_empty());
-        app.media_command(Command::Pause);
-        app.media_command(Command::TogglePlayPause);
-        for paused in [true, false] {
-            assert!(
-                matches!(audio.try_recv(), Ok(AudioCommand::SetPaused(value)) if value == paused)
-            );
-        }
-        app.snapshot.state = TransportState::Paused;
-        app.transport.pause_requested = None;
-        app.media_command(Command::Pause);
-        assert!(audio.is_empty());
-        app.media_command(Command::Play);
-        app.media_command(Command::TogglePlayPause);
-        for paused in [false, true] {
-            assert!(
-                matches!(audio.try_recv(), Ok(AudioCommand::SetPaused(value)) if value == paused)
-            );
-        }
-
-        app.media_command(Command::Next);
-        assert_eq!(opened(&mut app, &audio).1, second.id);
-        assert_eq!(app.queue.position(), Some(1));
-        audio.try_iter().for_each(drop);
-        playing_snapshot(&mut app, second.id);
-        app.media_command(Command::Previous);
-        assert_eq!(opened(&mut app, &audio).1, first.id);
-        assert_eq!(app.queue.position(), Some(0));
-        audio.try_iter().for_each(drop);
-        app.media_command(Command::Stop);
-        assert!(matches!(audio.try_recv(), Ok(AudioCommand::Stop)));
-        assert!(app.media_snapshot().track_id.is_none());
-        assert_eq!(
-            app.media_command(Command::ShowWindow),
-            Some(WindowAction::Show)
-        );
-        assert_eq!(
-            app.media_command(Command::ToggleWindowVisibility),
-            Some(WindowAction::Toggle)
-        );
-        app.media_command(Command::Quit);
-        assert!(app.should_quit);
-    }
-
-    #[test]
-    fn media_seek_requires_an_open_seekable_occurrence_and_rejects_stale_positions() {
-        let fixture = TestLibrary::new();
-        let track = fixture.track("first.mp3");
-        let (mut app, audio, _) = App::for_test(AppConfig::default());
-        app.tracks_by_id.insert(track.id, track.clone());
-        app.start_local_queue(vec![track.id, track.id], 0, true);
-        opened(&mut app, &audio);
-        audio.try_iter().for_each(drop);
-        playing_snapshot(&mut app, track.id);
-
-        let state = app.media_snapshot();
-        assert_eq!(state.title, track.title);
-        assert_eq!(state.artist, track.artist);
-        assert_eq!(state.album, track.album);
-        assert_eq!(state.status, PlaybackStatus::Playing);
-        assert!(state.can_seek && state.can_next && !state.can_previous);
-        assert_eq!(state.duration_ms, Some(12_000));
-        assert_eq!(state.position_ms, 1_234);
-        let first_id = state.track_id.unwrap();
-        for (track_id, position_ms) in [("/stale".into(), 5_000), (first_id.clone(), 12_001)] {
-            app.media_command(Command::SetPosition {
-                track_id,
-                position_ms,
-            });
-        }
-        assert!(audio.is_empty());
-        app.media_command(Command::SetPosition {
-            track_id: first_id.clone(),
-            position_ms: 5_000,
-        });
-        let Ok(AudioCommand::Seek {
-            target_ms: 5_000,
-            request_id,
-        }) = audio.try_recv()
-        else {
-            panic!("expected matching absolute seek");
-        };
-        app.handle_seek_completed(request_id + 1, 4_999);
-        assert_eq!(app.media_snapshot().seek_serial, 0);
-        app.handle_seek_completed(request_id, 4_999);
-        assert_eq!(app.media_snapshot().seek_serial, 1);
-        assert_eq!(app.media_snapshot().position_ms, 4_999);
-        audio.try_iter().for_each(drop);
-        app.media_command(Command::SeekRelative(-10_000));
-        assert!(matches!(
-            audio.try_recv(),
-            Ok(AudioCommand::Seek { target_ms: 0, .. })
-        ));
-
-        app.media_command(Command::Next);
-        app.media_command(Command::SetPosition {
-            track_id: first_id.clone(),
-            position_ms: 7_000,
-        });
-        assert_eq!(opened(&mut app, &audio).1, track.id);
-        assert_ne!(
-            app.media_snapshot().track_id.as_deref(),
-            Some(first_id.as_str())
-        );
-        audio.try_iter().for_each(drop);
-        app.media_command(Command::SetPosition {
-            track_id: first_id,
-            position_ms: 7_000,
-        });
-        assert!(audio.is_empty());
-    }
-
-    #[test]
-    fn media_snapshot_uses_decoder_seekability_for_youtube_and_never_seeks_live_radio() {
-        let (mut app, audio, _) = App::for_test(AppConfig::default());
+    fn media_keys_skip_once_and_previous_does_not_restart_the_song() {
+        use crate::media::{Command, Origin};
+        let (mut app, _, _) = App::for_test(AppConfig::default());
         let (requested, _) = workers(&mut app);
-        app.start_queue(vec![ytm("SampleID001")], 0, true, None, false);
-        let request = requested.try_recv().unwrap();
-        app.handle_resolve(resolved(request, "http://youtube.invalid/fixture"));
-        let (_, playing) = opened(&mut app, &audio);
-        playing_snapshot(&mut app, playing);
-        let youtube = app.media_snapshot();
-        assert_eq!(youtube.title, "SampleID001");
-        assert_eq!(youtube.artist, "Artist");
-        assert_eq!(youtube.album, "YouTube Music");
-        assert!(youtube.can_seek);
-        app.snapshot.seekable = false;
-        assert!(!app.media_snapshot().can_seek);
-        audio.try_iter().for_each(drop);
-
-        app.active_tab = SourceTab::Radio;
-        app.radio_stations.push(RadioStation {
-            uuid: "fixture".into(),
-            name: "Fixture Radio".into(),
-            url_resolved: "https://radio.invalid/live".into(),
-            tags: String::new(),
-            country: "RU".into(),
-            codec: "MP3".into(),
-            bitrate: 128,
-        });
-        app.play_current_tab_selection();
-        assert!(matches!(
-            audio.try_recv(),
-            Ok(AudioCommand::PrimeNext { .. })
-        ));
-        let (_, playing) = opened(&mut app, &audio);
-        playing_snapshot(&mut app, playing);
-        app.snapshot.duration_ms = None;
-        let radio = app.media_snapshot();
-        assert_eq!(radio.title, "Fixture Radio");
-        assert_eq!(radio.album, "Radio");
-        assert_eq!(radio.duration_ms, None);
-        assert!(!radio.can_seek);
-        audio.try_iter().for_each(drop);
-        app.media_command(Command::SetPosition {
-            track_id: radio.track_id.unwrap(),
-            position_ms: 500,
-        });
-        app.media_command(Command::SeekRelative(10_000));
-        assert!(audio.is_empty());
+        app.start_queue(vec![ytm("1"), ytm("2"), ytm("3")], 0, false, None, false);
+        assert_eq!(requested.try_recv().unwrap().item.id, "1");
+        app.media_command(Command::Next, Origin::Hotkey);
+        app.media_command(Command::Next, Origin::System);
+        assert_eq!(requested.try_recv().unwrap().item.id, "2");
+        assert!(requested.try_recv().is_err());
+        app.snapshot.state = TransportState::Playing;
+        app.snapshot.position_ms = 12000;
+        app.snapshot.seekable = true;
+        app.media_command(Command::Previous, Origin::Hotkey);
+        assert_eq!(requested.try_recv().unwrap().item.id, "1");
     }
 
     #[test]
@@ -1158,7 +885,7 @@ mod tests {
         assert!(app.transport.prefetched.is_none());
         assert_eq!(app.stream_now_playing.as_ref().unwrap().id, playing);
 
-        app.switch_tab(SourceTab::YouTube);
+        app.switch_tab(SourceTab::Yandex);
         app.ytm.search.set("new query");
         app.submit_search();
         app.switch_tab(SourceTab::Local);
@@ -1185,123 +912,6 @@ mod tests {
         assert!(requested.try_recv().is_err());
     }
 
-    fn start_prefetch_pair(
-        app: &mut App,
-        audio: &Receiver<AudioCommand>,
-    ) -> (
-        Receiver<ResolveRequest>,
-        ResolveRequest,
-        (RequestId, TrackId),
-    ) {
-        let (requested, prefetched) = workers(app);
-        app.start_queue(
-            vec![ytm("SampleID001"), ytm("SampleID002")],
-            0,
-            true,
-            None,
-            false,
-        );
-        app.handle_resolve(resolved(
-            requested.try_recv().unwrap(),
-            "https://audio.invalid/first",
-        ));
-        let playing = opened(app, audio);
-        (requested, prefetched.try_recv().unwrap(), playing)
-    }
-
-    #[test]
-    fn manual_next_and_eof_reuse_the_in_flight_next_track_request() {
-        use std::sync::atomic::Ordering;
-        for eof in [false, true] {
-            let (mut app, audio, _) = App::for_test(AppConfig::default());
-            let (requested, prefetch, (request, track_id)) = start_prefetch_pair(&mut app, &audio);
-            if eof {
-                app.handle_end_event(request, track_id);
-            } else {
-                app.next_track();
-                app.control_pause(Some(true));
-            }
-            assert!(requested.is_empty(), "next track resolved twice");
-            assert!(!prefetch.cancel.load(Ordering::Acquire));
-            assert_eq!(app.queue.current().unwrap().id, prefetch.key.entry_id);
-            let (prefetch_jobs, next_job) = bounded(1);
-            app.prefetch_tx = prefetch_jobs;
-            app.queue.append(vec![ytm("SampleID003")]);
-            app.prime_next_track();
-            assert!(
-                next_job.is_empty(),
-                "a mix update superseded the current job"
-            );
-            assert!(audio.is_empty());
-            app.handle_resolve(resolved(prefetch, "https://audio.invalid/second"));
-            let AudioCommand::Open {
-                playable,
-                autoplay,
-                request_id,
-                ..
-            } = audio.try_recv().unwrap()
-            else {
-                panic!("expected the prefetched track");
-            };
-            assert_eq!(playable.track_id, ytm_track_id("SampleID002"));
-            assert!(
-                matches!(playable.source, TrackSource::HttpVod { url, .. } if url == "https://audio.invalid/second")
-            );
-            assert_eq!(autoplay, eof);
-            app.handle_opened(request_id);
-            assert_eq!(next_job.try_recv().unwrap().item.id, "SampleID003");
-            assert!(requested.is_empty());
-        }
-    }
-
-    #[test]
-    fn promoted_prefetch_retries_once_on_failure_and_preserves_play_intent() {
-        let (mut app, audio, _) = App::for_test(AppConfig::default());
-        let (requested, prefetch, _) = start_prefetch_pair(&mut app, &audio);
-        app.next_track();
-        app.control_pause(Some(true));
-        app.handle_resolve(ResolveResponse {
-            key: prefetch.key,
-            result: Err("prefetch failed".into()),
-        });
-        let retry = requested.try_recv().unwrap();
-        assert_eq!(retry.key.entry_id, prefetch.key.entry_id);
-        assert_ne!(retry.key.request_id, prefetch.key.request_id);
-        assert!(!app.transport.resolving.as_ref().unwrap().intent.autoplay);
-        app.handle_resolve(ResolveResponse {
-            key: retry.key,
-            result: Err("foreground failed".into()),
-        });
-        assert!(app.transport.resolving.is_none());
-        assert_eq!(app.ytm.playback_error.as_deref(), Some("foreground failed"));
-        assert!(requested.is_empty());
-        assert!(audio.is_empty());
-    }
-
-    #[test]
-    fn queue_or_session_change_cancels_the_promoted_request_and_ignores_its_reply() {
-        use std::sync::atomic::Ordering;
-        for change_session in [false, true] {
-            let (mut app, audio, _) = App::for_test(AppConfig::default());
-            let (requested, prefetch, _) = start_prefetch_pair(&mut app, &audio);
-            app.next_track();
-            if change_session {
-                app.reset_ytm_for_account(false);
-            } else {
-                app.start_queue(vec![ytm("SampleID003")], 0, true, None, false);
-            }
-            assert!(prefetch.cancel.load(Ordering::Acquire));
-            let replacement = requested.try_recv().unwrap();
-            app.handle_resolve(resolved(prefetch, "https://audio.invalid/stale"));
-            assert!(audio.is_empty());
-            app.handle_resolve(resolved(replacement, "https://audio.invalid/current"));
-            assert!(
-                matches!(audio.try_recv(), Ok(AudioCommand::Open { playable, .. })
-                if matches!(playable.source, TrackSource::HttpVod { ref url, .. } if url == "https://audio.invalid/current"))
-            );
-        }
-    }
-
     #[test]
     fn repeat_one_repeats_on_eof_and_manual_next_advances_an_occurrence() {
         let mut config = AppConfig::default();
@@ -1314,8 +924,6 @@ mod tests {
         let occurrence = first.key.entry_id;
         app.handle_resolve(resolved(first, "http://first.invalid"));
         let (open, playing) = opened(&mut app, &audio);
-        app.ytm.resolved_cache = Default::default();
-        app.transport.prefetched = None;
         app.handle_end_event(open, playing);
         let repeated = requested.try_recv().unwrap();
         assert_eq!(repeated.key.entry_id, occurrence);
@@ -1499,6 +1107,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn restored_queue_is_paused_and_manual_tracks_precede_suggestions() {
+        let (mut app, audio, _) = App::for_test(AppConfig::default());
+        let (requested, _) = workers(&mut app);
+        app.queue
+            .replace(vec![ytm("1001"), ytm("1002"), ytm("1003")], 1, false);
+        app.queue.mark_auto(1);
+        let rows: Vec<_> = (0..3).map(|i| app.record_at(i).unwrap()).collect();
+        let data = serde_json::to_string(&rows).unwrap();
+        app.resume_entries(serde_json::from_str(&data).unwrap(), 1, 73520, false, false);
+        let req = requested.try_recv().unwrap();
+        assert_eq!(req.item.id, "1002");
+        app.handle_resolve(resolved(req, "https://audio.invalid/fresh"));
+        assert!(matches!(
+            audio.try_recv(),
+            Ok(AudioCommand::Open {
+                autoplay: false,
+                resume_ms: Some(73520),
+                ..
+            })
+        ));
+        let (id, source) = ytm("1004");
+        app.queue.enqueue(id, source, false);
+        assert_eq!(app.queue.entry(2).unwrap().track_id, id);
+        assert!(app.queue.entry(3).unwrap().suggested);
+    }
+
+    #[test]
+    fn sleep_at_end_prevents_next_and_preserves_volume() {
+        let (mut app, audio, _) = App::for_test(AppConfig::default());
+        app.queue.replace(vec![ytm("1"), ytm("2")], 0, false);
+        app.fusion.sleep = Some(crate::fusion::Sleep::Queue);
+        assert!(!app.ends_here());
+        app.fusion.sleep = Some(crate::fusion::Sleep::Song);
+        app.handle_track_ended();
+        assert_eq!(app.queue.position(), Some(0));
+        assert!(matches!(
+            audio.try_recv(),
+            Ok(AudioCommand::SetPaused(true))
+        ));
+        assert!(matches!(audio.try_recv(),Ok(AudioCommand::SetVolume(v)) if v==app.config.volume));
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn fusion_paused_local_resume_decodes_at_saved_position() {
+        let fixture = TestLibrary::new();
+        let local = fixture.track("resume.wav");
+        fixture.file("resume.wav", &wave_fixture());
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        let (audio, mut pull) = AudioEngine::for_stream_test();
+        app.audio = audio;
+        let id = local.id;
+        app.tracks_by_id.insert(id, local);
+        app.queue.replace(vec![(id, QueueSource::Local)], 0, false);
+        let saved = app.record_at(0).unwrap();
+        app.resume_entries(vec![saved], 0, 3500, false, false);
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            app.tick(0.);
+            if app.snapshot.state == TransportState::Paused && app.snapshot.track_id == Some(id) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "no paused snapshot");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            app.snapshot.position_ms.abs_diff(3500) < 30,
+            "{}",
+            app.snapshot.position_ms
+        );
+        app.toggle_pause();
+        loop {
+            app.tick(0.);
+            if app.snapshot.state == TransportState::Playing
+                && let Some(block) = pull()
+            {
+                assert!(block.start_ms.abs_diff(3500) < 30, "{}", block.start_ms);
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        app.audio.shutdown();
+    }
+
     fn wave_fixture() -> Vec<u8> {
         let bytes = 9 * 48_000 * 2;
         let mut wav = b"RIFF".to_vec();
@@ -1517,7 +1211,60 @@ mod tests {
         wav
     }
 
-    fn check_signed_url_expiry(status: &str) {
+    #[test]
+    fn studio_http_crossfade_buffers_second_song_and_advances_metadata() {
+        let mut data = wave_fixture();
+        for p in data[44..].chunks_mut(2) {
+            p.copy_from_slice(&16384i16.to_le_bytes());
+        }
+        let server = Server::start(move |request| ranged_response(&data, request));
+        let fixture = TestLibrary::new();
+        let first = fixture.track("silent.wav");
+        fixture.file("silent.wav", &wave_fixture());
+        let (mut app, _, _) = App::for_test(AppConfig::default());
+        let (audio, mut pull) = AudioEngine::for_stream_test();
+        app.audio = audio;
+        let (_, prefetch) = workers(&mut app);
+        app.tracks_by_id.insert(first.id, first.clone());
+        app.studio.opts.fade = 4;
+        app.studio_sync();
+        app.start_queue(
+            vec![(first.id, QueueSource::Local), ytm("98765")],
+            0,
+            true,
+            None,
+            false,
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let mut middle = false;
+        let mut staged = false;
+        while Instant::now() < deadline {
+            app.tick(0.);
+            if let Ok(req) = prefetch.try_recv() {
+                app.handle_resolve(resolved(req, &server.url));
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            if app.queue.position() == Some(1) {
+                assert!(middle && staged);
+                assert_eq!(app.stream_now_playing.as_ref().unwrap().title, "98765");
+                return;
+            }
+            if let Some(b) = pull() {
+                if b.track_id == first.id && (6950..7050).contains(&b.start_ms) {
+                    assert!((0.20..0.30).contains(&b.samples[0]), "{}", b.samples[0]);
+                    middle = true;
+                }
+                if b.transition.is_some() {
+                    assert!((3950..4050).contains(&b.start_ms));
+                    staged = true;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(1))
+            }
+        }
+        panic!("no handoff");
+    }
+    fn check_stream_retry(status: &str, expected: &str) {
         let data = wave_fixture();
         let status = status.to_owned();
         let server = Server::start(move |request| {
@@ -1551,7 +1298,8 @@ mod tests {
             assert!(Instant::now() < deadline, "expired range was not retried");
             std::thread::sleep(Duration::from_millis(1));
         };
-        let intent = app.transport.resolving.as_ref().unwrap().intent;
+        let (_, intent) = app.transport.resolving.unwrap();
+        assert!(retry.force_refresh);
         assert_eq!(retry.key.entry_id, entry_id);
         assert_eq!(intent.resume_ms, Some(last_position));
         assert!(
@@ -1571,8 +1319,7 @@ mod tests {
         assert_eq!(first_after_reopen.start_ms, last_position);
         loop {
             app.tick(0.0);
-            if app.ytm.playback_error.as_deref() == Some(HttpAudioError::Gone.to_string().as_str())
-            {
+            if app.ytm.playback_error.as_deref() == Some(expected) {
                 break;
             }
             while pull().is_some() {}
@@ -1589,67 +1336,20 @@ mod tests {
     }
 
     #[test]
-    fn rejects_late_forbidden_without_refresh_and_evicts_the_cached_url() {
-        let (mut app, audio, _) = App::for_test(AppConfig::default());
-        let (requests, _) = workers(&mut app);
-        let id = "FixtureAt01";
-        app.start_queue(vec![ytm(id)], 0, true, None, false);
-        app.handle_resolve(resolved(
-            requests.try_recv().unwrap(),
-            "https://audio.invalid/fresh",
-        ));
-        assert!(app.ytm_audio_waiting());
-        assert!(app.ytm.resolved_cache.get(id, SystemTime::now()).is_none());
-        let (request, track_id) = opened(&mut app, &audio);
-        assert!(app.ytm.resolved_cache.get(id, SystemTime::now()).is_some());
-        app.handle_source_failed(
-            DecodeError::Http(HttpAudioError::Forbidden),
-            request,
-            track_id,
-            2000,
-            true,
-        );
-        assert!(app.ytm.resolved_cache.get(id, SystemTime::now()).is_none());
-        assert!(
-            app.ytm
-                .playback_error
-                .as_deref()
-                .is_some_and(|error| error.contains("403"))
-        );
-        assert!(requests.try_recv().is_err());
-    }
-
-    #[test]
-    fn changing_tracks_cancels_resolution_and_a_pending_audio_open() {
-        use std::sync::atomic::Ordering;
-        let (mut app, audio, _) = App::for_test(AppConfig::default());
-        let (requests, _) = workers(&mut app);
-        app.start_queue(
-            vec![ytm("FixtureAt01"), ytm("FixtureAt02")],
-            0,
-            true,
-            None,
-            false,
-        );
-        let first = requests.try_recv().unwrap();
-        app.next_track();
-        assert!(first.cancel.load(Ordering::Acquire));
-        let second = requests.try_recv().unwrap();
-        app.handle_resolve(resolved(second, "https://audio.invalid/second"));
-        let AudioCommand::Open {
-            stream_open: Some(options),
-            ..
-        } = audio.try_recv().unwrap()
-        else {
-            panic!("expected cancellable audio open");
-        };
-        app.prev_track();
-        assert!(options.cancel.load(Ordering::Acquire));
-        assert!(!app.ytm_audio_waiting());
+    fn signed_403_reresolves_once_and_restores_position() {
+        check_stream_retry("403 Forbidden", EXPIRED_URL);
     }
 
     #[test]
     fn signed_410_reresolves_once_and_restores_position() {
-        check_signed_url_expiry("410 Gone");
+        check_stream_retry("410 Gone", EXPIRED_URL);
+    }
+
+    #[test]
+    fn gateway_timeout_refreshes_once_and_restores_position() {
+        check_stream_retry(
+            "504 Gateway Timeout",
+            crate::core::stream::http_source::STREAM_NETWORK,
+        );
     }
 }

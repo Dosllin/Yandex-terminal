@@ -24,22 +24,37 @@ pub enum HitAction {
     GlyphMode,
     ToggleZenHands,
     Visualizer,
+    #[cfg(windows)]
+    Show,
+    Studio,
+    Fusion(u8),
+    ChangeTheme,
+    Density,
+    Chart,
+    Likes,
+    Lyrics,
+    Queue,
+    Mini,
     PlayerView,
+    CycleLayout,
+    ReturnToLibrary,
+    LyricsScroll,
+    SeekLine(u64),
     Progress,
     Tab(SourceTab),
-    YmSection(crate::core::ym::model::YmSection),
-    ScSection(crate::core::sc::model::ScSection),
-    SpSection(crate::core::spotify::SpSection),
-    VkSection(crate::core::vk::model::VkSection),
     LocalTab(LocalView),
     LocalBreadcrumb(usize),
     PlayFolder,
-    Playlists(crate::ui::playlists::Action),
     Search,
     YtmWave,
+    YtmHome,
+    YtmLibrary,
+    WaveSettings,
+    Artist(bool),
+    PlayingRating(bool),
     YtmCollections,
     YtmOpenSettings,
-    YtmGuestSearch,
+    YtmLogin,
     YtmCollectionAction(CollectionAction),
     YtmDialogField(usize),
     YtmDialogSubmit,
@@ -130,6 +145,7 @@ impl HitboxRegistry {
         self.hit(self.pointer?, modal).map(|target| &target.action)
     }
 
+    #[cfg(test)]
     pub fn target(&self, action: &HitAction) -> Option<&HitTarget> {
         self.targets.iter().find(|target| &target.action == action)
     }

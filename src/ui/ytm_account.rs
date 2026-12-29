@@ -2,14 +2,16 @@ use crate::app::App;
 use crate::app::ytm_account::{CollectionAction, Dialog, FormKind};
 use crate::core::ytm::model::YtmItem;
 use crate::ui::hitboxes::{HitAction, HitLayer};
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, Clear, Paragraph};
 
 const ACCENT: Color = Color::Rgb(255, 125, 139);
-const ACTIONS: [(CollectionAction, &str); 7] = [
+const ACTIONS: [(CollectionAction, &str); 13] = [
+    (CollectionAction::PlayNext, "Играть следующим · F9"),
+    (CollectionAction::PlayLast, "В конец очереди · F10"),
     (CollectionAction::Library, "Мои плейлисты"),
     (CollectionAction::Likes, "Понравившиеся"),
     (CollectionAction::Create, "+ Приватный плейлист"),
@@ -19,19 +21,16 @@ const ACTIONS: [(CollectionAction, &str); 7] = [
         "Убрать выбранную запись из плейлиста",
     ),
     (CollectionAction::Like, "Поставить лайк"),
-    (CollectionAction::Unlike, "Снять лайк"),
+    (CollectionAction::Unlike, "Снять лайк с трека"),
+    (CollectionAction::Dislike, "Поставить дизлайк треку"),
+    (CollectionAction::UndoDislike, "Снять дизлайк с трека"),
+    (CollectionAction::LikePlaylist, "Поставить лайк плейлисту"),
+    (CollectionAction::UnlikePlaylist, "Снять лайк с плейлиста"),
 ];
 
 pub fn handle_key(app: &mut App, key: KeyEvent) {
     match key.code {
         KeyCode::Esc => app.cancel_ytm_dialog(),
-        KeyCode::Char('y' | 'Y' | 'д' | 'Д')
-            if key.kind == KeyEventKind::Press
-                && matches!(app.ytm.account.dialog, Some(Dialog::ConfirmBrowser { .. }))
-                && app.hitboxes.target(&HitAction::YtmDialogSubmit).is_some() =>
-        {
-            app.confirm_browser_import();
-        }
         KeyCode::Enter => {
             if let Some(Dialog::Collections) = app.ytm.account.dialog {
                 let action = ACTIONS[app.ytm.account.collection_focus].0;
@@ -101,14 +100,30 @@ fn enabled(app: &App, action: CollectionAction) -> bool {
     if matches!(action, CollectionAction::Library | CollectionAction::Likes) {
         return true;
     }
+    if matches!(
+        action,
+        CollectionAction::PlayNext | CollectionAction::PlayLast
+    ) {
+        return matches!(app.action_item(), Some(YtmItem::Track { .. }));
+    }
     if !app.ytm.account.session.writable() || app.ytm.account.pending() {
         return false;
     }
-    match (action, app.ytm.selected()) {
+    if matches!(
+        action,
+        CollectionAction::LikePlaylist | CollectionAction::UnlikePlaylist
+    ) {
+        return app.action_playlist().is_some();
+    }
+    match (action, app.action_item()) {
         (CollectionAction::Create, _) => true,
         (CollectionAction::Remove, Some(YtmItem::Track { occurrence, .. })) => occurrence.is_some(),
         (
-            CollectionAction::Add | CollectionAction::Like | CollectionAction::Unlike,
+            CollectionAction::Add
+            | CollectionAction::Like
+            | CollectionAction::Unlike
+            | CollectionAction::Dislike
+            | CollectionAction::UndoDislike,
             Some(YtmItem::Track { .. }),
         ) => true,
         _ => false,
@@ -162,11 +177,18 @@ impl Row {
 }
 
 pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
+    if let Some(Dialog::Waiting { code: Some(code) }) = &app.ytm.account.dialog
+        && area.width >= 66
+        && area.height >= 21
+        && super::qr::draw(frame, code, area)
+    {
+        return;
+    }
     let Some(dialog) = &app.ytm.account.dialog else {
         return;
     };
     let mut rows = Vec::new();
-    let mut submit = None;
+    let mut submit = false;
     let title = match dialog {
         Dialog::Edit(form) => {
             let choices = form.choices();
@@ -185,13 +207,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     .width
                     .min(72)
                     .saturating_sub(crate::ui::icons::cells(label) + 5);
-                let value = if matches!(form.kind, FormKind::OAuth) && i == 1 {
-                    if field.as_str().is_empty() {
-                        String::new()
-                    } else {
-                        "••••••••".into()
-                    }
-                } else if focused {
+                let value = if focused {
                     let (before, after) = field.visible_parts(width);
                     format!("{before}▌{after}")
                 } else {
@@ -203,44 +219,48 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     HitAction::YtmDialogField(i + shift),
                 ));
             }
-            submit = Some("Enter · Подтвердить");
+            submit = true;
             match form.kind {
-                FormKind::OAuth => "Вход по коду · OAuth-клиент для ТВ",
-                FormKind::Browser => "Импорт cookies из браузера",
-                FormKind::File => "Импорт cookies.txt",
                 FormKind::Create => "Новый приватный плейлист",
             }
         }
-        Dialog::ConfirmBrowser {
-            browser, profile, ..
-        } => {
-            let profile = if profile.is_empty() {
-                "автовыбор yt-dlp"
-            } else {
-                profile
-            };
-            rows.push(Row::new(format!("Браузер · {}", browser.label())));
-            rows.push(Row::new(format!("Профиль · {profile}")));
-            rows.push(Row::new("yt-dlp прочитает базу cookies этого профиля."));
-            rows.push(Row::new(
-                "Плеер возьмёт cookies Google и YouTube для входа.",
-            ));
-            submit = Some("Y / Д · Разрешить чтение cookies");
-            "Разрешение на импорт cookies"
+        Dialog::SwitchAccount(next) => {
+            rows.push(Row::new("Яндекс вернул другой профиль. Сменить аккаунт?"));
+            rows.push(Row::new(format!(
+                "Сейчас   {}",
+                app.ytm.account.session.profile_label()
+            )));
+            rows.push(Row::new(format!("Новый    {}", next.profile_label())));
+            rows.push(Row::new("У каждого профиля свои треки, плейлисты и волна."));
+            rows.push(Row::new("После смены воспроизведение Яндекса остановится."));
+            submit = true;
+            "Смена аккаунта"
         }
         Dialog::Waiting { code } => {
             if let Some(code) = code {
                 rows.push(Row::new("Открой в браузере"));
                 rows.push(Row::new(&code.verification_url));
                 rows.push(Row::new(format!("Код · {}", code.user_code)));
-                rows.push(Row::new("Ожидаю подтверждения Google…"));
+                rows.push(Row::new(
+                    "Перед вводом кода выбери профиль с нужной музыкой.",
+                ));
+                rows.push(Row::new(format!(
+                    "Осталось {} с · Для QR разверни окно",
+                    code.expires.saturating_sub(code.issued.elapsed().as_secs())
+                )));
             } else {
                 rows.push(Row::new("Подключаю аккаунт…"));
             }
             "Авторизация"
         }
         Dialog::Collections => {
-            for (index, (action, label)) in ACTIONS.iter().enumerate() {
+            let visible = usize::from(area.height.saturating_sub(5)).max(1);
+            let start = app
+                .ytm
+                .account
+                .collection_focus
+                .saturating_sub(visible.saturating_sub(1));
+            for (index, (action, label)) in ACTIONS.iter().enumerate().skip(start).take(visible) {
                 rows.push(if enabled(app, *action) {
                     Row::action(
                         *label,
@@ -265,20 +285,19 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
                     HitAction::YtmDialogField(index),
                 ));
             }
-            submit = Some("Enter · Подтвердить");
+            submit = true;
             "Куда добавить трек"
         }
     };
-    if let Some(status) = app
-        .ytm
-        .account
-        .status
-        .or_else(|| app.ytm.account.session.connection_status())
-    {
+    if let Some(status) = app.ytm.account.status {
         rows.push(Row::new(status));
     }
-    if let Some(label) = submit {
-        rows.push(Row::action(label, false, HitAction::YtmDialogSubmit));
+    if submit {
+        rows.push(Row::action(
+            "Enter · Подтвердить",
+            false,
+            HitAction::YtmDialogSubmit,
+        ));
     }
     rows.push(Row::action(
         "Esc · Закрыть / отменить",
@@ -312,81 +331,5 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
         if let Some(action) = row.action {
             app.hitboxes.register(line, inner, action, HitLayer::Modal);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::app::ytm_account::AccountAction;
-    use crate::config::AppConfig;
-    use crossterm::event::{Event, KeyModifiers};
-    use ratatui::{Terminal, backend::TestBackend};
-
-    #[test]
-    fn browser_import_names_the_browser_and_profile_and_requires_separate_consent() {
-        let (mut app, _, _) = App::for_test(AppConfig::default());
-        app.ytm_account_action(AccountAction::BrowserCookies);
-        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
-        for code in [KeyCode::Right, KeyCode::Tab] {
-            crate::ui::input::handle_event(&mut app, key(code));
-        }
-        crate::ui::input::handle_event(&mut app, Event::Paste("Work".into()));
-        for _ in 0..2 {
-            crate::ui::input::handle_event(&mut app, key(KeyCode::Enter));
-            assert!(!app.ytm.account.pending());
-        }
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal
-            .draw(|frame| crate::ui::draw(frame, &mut app))
-            .unwrap();
-        let rendered: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        for text in [
-            "Chrome",
-            "Work",
-            "прочитает базу cookies",
-            "для входа",
-            "Разрешить чтение",
-        ] {
-            assert!(rendered.contains(text), "{text}");
-        }
-        assert!(app.hitboxes.target(&HitAction::YtmDialogSubmit).is_some());
-        crate::ui::input::handle_event(&mut app, key(KeyCode::Esc));
-        assert!(app.ytm.account.dialog.is_none());
-        assert!(!app.ytm.account.pending());
-    }
-
-    #[test]
-    fn oauth_secret_is_editable_by_paste_and_masked_in_the_modal() {
-        let (mut app, _, _) = App::for_test(AppConfig::default());
-        app.open_settings();
-        app.ytm_account_action(AccountAction::Device);
-        let key = |code| Event::Key(KeyEvent::new(code, KeyModifiers::NONE));
-        crate::ui::input::handle_event(&mut app, key(KeyCode::Tab));
-        crate::ui::input::handle_event(&mut app, Event::Paste("fixture-client".into()));
-        crate::ui::input::handle_event(&mut app, key(KeyCode::Tab));
-        crate::ui::input::handle_event(&mut app, Event::Paste("fixture-private-value".into()));
-        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        terminal
-            .draw(|frame| crate::ui::draw(frame, &mut app))
-            .unwrap();
-        let rendered: String = terminal
-            .backend()
-            .buffer()
-            .content()
-            .iter()
-            .map(|cell| cell.symbol())
-            .collect();
-        assert!(rendered.contains("fixture-client"));
-        assert!(rendered.contains("••••••••"));
-        assert!(!rendered.contains("fixture-private-value"));
-        crate::ui::input::handle_event(&mut app, key(KeyCode::Esc));
-        assert!(app.show_settings && app.ytm.account.dialog.is_none());
     }
 }

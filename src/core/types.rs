@@ -1,5 +1,4 @@
 #![allow(dead_code)]
-use crate::core::diagnostics::redact;
 use crate::core::queue::QueueTransition;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -13,6 +12,10 @@ pub enum TrackSource {
     Local(PathBuf),
     HttpVod {
         url: String,
+        #[serde(skip)]
+        backup: Option<String>,
+        #[serde(skip)]
+        recovery: bool,
         ext: String,
         headers: Vec<(String, String)>,
         cover_url: Option<String>,
@@ -22,36 +25,30 @@ pub enum TrackSource {
         station_name: String,
         station_uuid: Option<String>,
     },
-    Spotify {
-        uri: String,
-        cover_url: Option<String>,
-    },
 }
 
 impl std::fmt::Debug for TrackSource {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Local(path) => formatter
-                .debug_tuple("Local")
-                .field(&redact(&path.to_string_lossy()))
-                .finish(),
+            Self::Local(path) => formatter.debug_tuple("Local").field(path).finish(),
             Self::HttpVod { ext, .. } => formatter
                 .debug_struct("HttpVod")
-                .field("ext", &redact(ext))
+                .field("ext", ext)
                 .finish_non_exhaustive(),
-            Self::LiveStream { station_name, .. } => formatter
+            Self::LiveStream {
+                station_name,
+                station_uuid,
+                ..
+            } => formatter
                 .debug_struct("LiveStream")
-                .field("station_name", &redact(station_name))
-                .finish_non_exhaustive(),
-            Self::Spotify { uri, .. } => formatter
-                .debug_struct("Spotify")
-                .field("uri", &redact(uri))
+                .field("station_name", station_name)
+                .field("station_uuid", station_uuid)
                 .finish_non_exhaustive(),
         }
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct YtTrackItem {
     pub id: String,
     pub title: String,
@@ -61,18 +58,7 @@ pub struct YtTrackItem {
     pub thumbnail: Option<String>,
 }
 
-impl std::fmt::Debug for YtTrackItem {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("YtTrackItem")
-            .field("id", &redact(&self.id))
-            .field("title", &redact(&self.title))
-            .field("duration_ms", &self.duration_ms)
-            .finish_non_exhaustive()
-    }
-}
-
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RadioStation {
     pub uuid: String,
     pub name: String,
@@ -83,16 +69,6 @@ pub struct RadioStation {
     pub tags: String,
 }
 
-impl std::fmt::Debug for RadioStation {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RadioStation")
-            .field("name", &redact(&self.name))
-            .field("bitrate", &self.bitrate)
-            .finish_non_exhaustive()
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TrackMeta {
     pub id: TrackId,
@@ -101,8 +77,6 @@ pub struct TrackMeta {
     pub title: String,
     pub artist: String,
     pub album: String,
-    #[serde(default)]
-    pub year: Option<u16>,
     #[serde(default)]
     pub album_artist: Option<String>,
     pub track_number: Option<u32>,
@@ -225,7 +199,6 @@ pub enum AudioCommand {
         autoplay: bool,
         resume_ms: Option<u64>,
         request_id: RequestId,
-        stream_open: Option<crate::core::stream::http_source::HttpOpenOptions>,
     },
     PrimeNext {
         playable: Option<Playable>,
@@ -236,17 +209,14 @@ pub enum AudioCommand {
         target_ms: u64,
         request_id: RequestId,
     },
+    Studio([i8; 10], u8),
+    Normalize(bool),
     SetVolume(f32), // 0.0..=1.0
-    SetEqualizer(crate::core::audio::eq::EqSettings),
-    SetPlaybackSpeed(f32),
-    SetNormalizeLoudness(bool),
-    SetCrossfadeSecs(u8),
     SetDevice {
         request_id: RequestId,
         device_name: Option<String>,
         mode: OutputMode,
     },
-    RecoverOutput(String),
     Stop,
     Shutdown,
 }
@@ -280,8 +250,8 @@ pub enum AudioEvent {
         track_id: TrackId,
         request_id: RequestId,
     },
-    SourceFailed {
-        error: crate::core::audio::decode::DecodeError,
+    SourceRetry {
+        network: bool,
         request_id: RequestId,
         track_id: TrackId,
         position_ms: u64,
@@ -298,12 +268,6 @@ pub enum AudioEvent {
         analysis: Option<AnalysisConsumer>,
         message: String,
     },
-    OutputRecovered {
-        format: OutputFormatInfo,
-        analysis: AnalysisConsumer,
-        reason: String,
-    },
-    OutputUnavailable(String),
     Error {
         message: String,
         recoverable: bool,
@@ -424,20 +388,12 @@ impl RepeatMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SourceTab {
     #[default]
     Local,
-    YouTube,
-    Radio,
     Yandex,
-    SoundCloud,
-    Spotify,
-    Vk,
-}
-
-impl SourceTab {
-    pub const COUNT: usize = 7;
+    Radio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -446,7 +402,6 @@ pub enum CoverMode {
     Disc,
     Spin3D,
     StaticGlow,
-    Cassette,
 }
 
 impl CoverMode {
@@ -454,8 +409,7 @@ impl CoverMode {
         match self {
             Self::Disc => Self::Spin3D,
             Self::Spin3D => Self::StaticGlow,
-            Self::StaticGlow => Self::Cassette,
-            Self::Cassette => Self::Disc,
+            Self::StaticGlow => Self::Disc,
         }
     }
 
@@ -464,7 +418,6 @@ impl CoverMode {
             Self::Disc => "диск",
             Self::Spin3D => "3d ось",
             Self::StaticGlow => "статика",
-            Self::Cassette => "кассета",
         }
     }
 }
@@ -509,9 +462,9 @@ pub enum VisualizerMode {
     Bars,
     #[serde(alias = "Orbit")]
     Perimeter,
+    Retro,
+    Mirror,
     Scope,
-    Vectorscope,
-    Ring,
     Off,
 }
 
@@ -519,10 +472,10 @@ impl VisualizerMode {
     pub fn next(self) -> Self {
         match self {
             Self::Perimeter => Self::Bars,
-            Self::Bars => Self::Scope,
-            Self::Scope => Self::Vectorscope,
-            Self::Vectorscope => Self::Ring,
-            Self::Ring => Self::Off,
+            Self::Bars => Self::Retro,
+            Self::Retro => Self::Mirror,
+            Self::Mirror => Self::Scope,
+            Self::Scope => Self::Off,
             Self::Off => Self::Perimeter,
         }
     }
@@ -530,16 +483,16 @@ impl VisualizerMode {
     pub fn label(self) -> &'static str {
         match self {
             Self::Bars => "Столбики",
-            Self::Perimeter => "Вокруг обложки",
+            Self::Retro => "Ретро",
+            Self::Mirror => "Зеркало",
             Self::Scope => "Осциллограф",
-            Self::Vectorscope => "Векторскоп",
-            Self::Ring => "Кольцо",
+            Self::Perimeter => "Вокруг обложки",
             Self::Off => "Выкл",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum PlayerView {
     #[default]
     Split,

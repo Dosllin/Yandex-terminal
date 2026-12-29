@@ -2,7 +2,7 @@ use crate::app::App;
 use crate::core::types::{RepeatMode, TransportState, format_time_ms};
 use crate::ui::cover_pane;
 use crate::ui::hitboxes::HitAction;
-use crate::ui::icons::{ControlIcons, cells, fit_cells};
+use crate::ui::icons::{ControlIcons, cells};
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -34,6 +34,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     cover_pane::draw_mode_bar(frame, app, chunks[0], &buttons);
     cover_pane::draw(frame, app, chunks[1]);
     draw_track_info(frame, app, chunks[3], chunks[4]);
+    if matches!(
+        app.queue.current().map(|e| &e.source),
+        Some(crate::core::queue::QueueSource::Ytm(_))
+    ) {
+        app.hitboxes.add(chunks[3], HitAction::Artist(true));
+    }
     draw_controls(frame, app, chunks[6], chunks[8]);
     draw_progress(frame, app, chunks[10]);
 }
@@ -46,26 +52,20 @@ fn draw_track_info(frame: &mut Frame, app: &App, artist_area: Rect, title_area: 
 
     frame.render_widget(
         Paragraph::new(Line::from(Span::styled(
-            fit_cells(artist, artist_area.width),
+            artist,
             Style::default().fg(Color::Rgb(135, 145, 165)),
         )))
         .alignment(Alignment::Center),
         artist_area,
     );
 
-    let show_badge = !badge.is_empty() && cells(&badge).saturating_add(6) <= title_area.width;
-    let title_width = if show_badge {
-        title_area.width - cells(&badge) - 2
-    } else {
-        title_area.width
-    };
     let mut spans = vec![Span::styled(
-        fit_cells(title, title_width),
+        title,
         Style::default()
             .fg(Color::White)
             .add_modifier(Modifier::BOLD),
     )];
-    if show_badge {
+    if !badge.is_empty() {
         spans.push(Span::raw("  "));
         spans.push(Span::styled(
             badge,
@@ -79,7 +79,7 @@ fn draw_track_info(frame: &mut Frame, app: &App, artist_area: Rect, title_area: 
 }
 
 fn draw_controls(frame: &mut Frame, app: &mut App, btn_area: Rect, aux_area: Rect) {
-    let icons = ControlIcons::for_set(app.icon_set());
+    let icons = ControlIcons::for_set(app.config.icon_set);
     let is_playing = app.snapshot.state == TransportState::Playing;
     let play_glyph = if is_playing { "||" } else { icons.play };
 
@@ -167,7 +167,9 @@ pub fn draw_aux_controls(frame: &mut Frame, app: &mut App, aux_area: Rect, icons
     }
     let vol_pct = (app.config.volume.clamp(0.0, 1.0) * 100.0).round() as u32;
     let [shuf_w, rep_w, vol_w] = icons.aux_widths();
-    let aux_pad = aux_area.width.saturating_sub(aux_total) / 2;
+    let available = aux_area.width.saturating_sub(aux_total);
+    let extra = if available >= 7 { available.min(15) } else { 0 };
+    let aux_pad = (available - extra) / 2;
 
     let aux = Layout::default()
         .direction(Direction::Horizontal)
@@ -178,13 +180,18 @@ pub fn draw_aux_controls(frame: &mut Frame, app: &mut App, aux_area: Rect, icons
             Constraint::Length(rep_w),
             Constraint::Length(AUX_GAP),
             Constraint::Length(vol_w),
+            Constraint::Length(extra),
             Constraint::Min(0),
         ])
         .split(aux_area);
 
     app.hitboxes.add(aux[1], HitAction::Shuffle);
     app.hitboxes.add(aux[3], HitAction::Repeat);
-    app.hitboxes.add(aux[5], HitAction::Volume);
+    if extra > 0 {
+        draw_volume(frame, app, aux[6]);
+    } else {
+        app.hitboxes.add(aux[5], HitAction::Volume);
+    }
 
     let dim = Style::default().fg(Color::Rgb(85, 92, 108));
     let active = Style::default()
@@ -216,6 +223,21 @@ pub fn draw_aux_controls(frame: &mut Frame, app: &mut App, aux_area: Rect, icons
             .alignment(Alignment::Center),
         aux[5],
     );
+}
+
+pub fn draw_volume(frame: &mut Frame, app: &mut App, rect: Rect) {
+    if rect.is_empty() {
+        return;
+    }
+    let end = usize::from(rect.width - 1);
+    let fill = (app.config.volume.clamp(0.0, 1.0) * end as f32).round() as usize;
+    let bar = Line::from(vec![
+        Span::styled("━".repeat(fill), Style::new().fg(Color::Cyan)),
+        Span::styled("●", Style::new().fg(Color::White)),
+        Span::styled("─".repeat(end - fill), Style::new().fg(Color::DarkGray)),
+    ]);
+    frame.render_widget(Paragraph::new(bar), rect);
+    app.hitboxes.add(rect, HitAction::Volume);
 }
 
 fn draw_progress(frame: &mut Frame, app: &mut App, area: Rect) {
@@ -251,8 +273,7 @@ fn draw_progress(frame: &mut Frame, app: &mut App, area: Rect) {
         0.0
     };
     let knob = ((bar_w.saturating_sub(1)) as f64 * ratio).round() as usize;
-    let filled = "━".repeat(knob);
-    let rest = "─".repeat(bar_w.saturating_sub(knob + 1));
+    let (filled, rest) = app.peak_sections(bar_w, knob, true);
 
     let line = Line::from(vec![
         Span::styled(filled, Style::default().fg(Color::White)),

@@ -2,7 +2,7 @@ use crate::core::art::{AsciiFrame, square_half_blocks, thumbnail_raster};
 use crossbeam_channel::{Sender, bounded};
 use image::{ImageReader, RgbaImage};
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{Cursor, Read};
+use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -20,7 +20,7 @@ pub struct Thumbnail {
     pub rgba: Arc<RgbaImage>,
 }
 
-#[derive(Clone, Hash, PartialEq, Eq)]
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
 struct ThumbnailKey {
     url: String,
     side: u16,
@@ -124,8 +124,14 @@ impl ThumbnailLoader {
             return Vec::new();
         }
         let (wake, shared) = self.worker.get_or_insert_with(|| {
-            let agent = agent();
-            spawn(move |key| download(&agent, &key.url).and_then(|bytes| decode(&bytes, key.side)))
+            let agent = ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(3)))
+                .build()
+                .new_agent();
+            spawn(move |key| {
+                crate::core::art::cover_bytes(&agent, &key.url)
+                    .and_then(|bytes| decode(&bytes, key.side))
+            })
         });
         let mut state = shared.lock().unwrap();
         state.pending.clear();
@@ -173,52 +179,12 @@ fn spawn(
                     }
                 }
             })
-            .expect("YouTube Music thumbnail worker");
+            .expect("Яндекс Музыка thumbnail worker");
     }
     (wake, state)
 }
 
-pub(crate) fn agent() -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .proxy(None)
-        .middleware(crate::core::proxy::route)
-        .timeout_global(Some(Duration::from_secs(3)))
-        .https_only(true)
-        .build()
-        .new_agent()
-}
-
-pub(crate) fn download(agent: &ureq::Agent, url: &str) -> Option<Vec<u8>> {
-    if url.len() > 8192 {
-        return None;
-    }
-    let parsed = url::Url::parse(url).ok()?;
-    if parsed.scheme() != "https" || !parsed.username().is_empty() || parsed.password().is_some() {
-        return None;
-    }
-    let mut response = agent.get(url).call().ok()?;
-    let mut bytes = Vec::new();
-    response
-        .body_mut()
-        .as_reader()
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .ok()?;
-    (bytes.len() as u64 <= MAX_BYTES).then_some(bytes)
-}
-
 fn decode(bytes: &[u8], side: u16) -> Option<Thumbnail> {
-    let image = decode_image(bytes)?;
-    let rgba = thumbnail_raster(&image, u32::from(side) * 12);
-    let symbols = thumbnail_raster(&image, side.into());
-    Some(Thumbnail {
-        id: 0,
-        half_blocks: square_half_blocks(&symbols),
-        rgba: Arc::new(rgba),
-    })
-}
-
-pub(crate) fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
     if bytes.len() as u64 > MAX_BYTES {
         return None;
     }
@@ -230,7 +196,14 @@ pub(crate) fn decode_image(bytes: &[u8]) -> Option<image::DynamicImage> {
     limits.max_image_height = Some(2_048);
     limits.max_alloc = Some(32 * 1024 * 1024);
     reader.limits(limits);
-    reader.decode().ok()
+    let image = reader.decode().ok()?;
+    let rgba = thumbnail_raster(&image, u32::from(side) * 12);
+    let symbols = thumbnail_raster(&image, side.into());
+    Some(Thumbnail {
+        id: 0,
+        half_blocks: square_half_blocks(&symbols),
+        rgba: Arc::new(rgba),
+    })
 }
 
 #[cfg(test)]
@@ -276,7 +249,7 @@ mod tests {
         let next = || calls.recv_timeout(Duration::from_secs(2)).unwrap();
         let first = next();
         let second = next();
-        assert!(first != second);
+        assert_ne!(first, second);
         for key in [first, second] {
             assert!(visible.contains(&key.url.as_str()));
             assert_eq!(key.side, SMALL_SIDE);

@@ -6,7 +6,6 @@ use std::time::{Duration, Instant};
 const QUERY: &[u8] =
     b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[16t\x1b[14t\x1b[c\x1b]11;?\x1b\\";
 const OSC_BACKGROUND: &[u8] = b"\x1b]11;";
-const KEYBOARD_QUERY: &[u8] = b"\x1b[?u";
 const DEADLINE: Duration = Duration::from_millis(180);
 const PASTE_START: &[u8] = b"\x1b[200~";
 const PASTE_END: &[u8] = b"\x1b[201~";
@@ -20,7 +19,6 @@ pub(super) struct Geometry {
 #[derive(Default)]
 struct Replies {
     kitty: bool,
-    keyboard_enhancements: bool,
     sixel: bool,
     cell: Option<(u16, u16)>,
     window: Option<(u16, u16)>,
@@ -50,10 +48,6 @@ impl Replies {
             .position(|byte| (0x40..=0x7e).contains(byte))?;
         let values = std::str::from_utf8(&params[..end]).ok()?;
         match params[end] {
-            b'u' => {
-                values.strip_prefix('?')?.parse::<u16>().ok()?;
-                self.keyboard_enhancements = true;
-            }
             b'c' => {
                 let attributes = numbers(values.strip_prefix('?')?)?;
                 // The first value is the terminal class, not an option.
@@ -92,7 +86,7 @@ impl Replies {
         } else if self.sixel {
             GraphicsProtocol::Sixel
         } else {
-            return unavailable("терминал не подтвердил Kitty, Sixel или iTerm2");
+            return unavailable("терминал не подтвердил графический протокол");
         };
         let cell = self
             .cell
@@ -199,14 +193,13 @@ fn known_iterm(program: Option<&str>, terminal: Option<&str>, wezterm: Option<&s
     }) || wezterm.is_some_and(|path| !path.is_empty())
 }
 
-pub fn probe(writer: &mut impl Write) -> (TerminalCaps, Vec<Event>, bool) {
+pub fn probe(writer: &mut impl Write) -> (TerminalCaps, Vec<Event>) {
     let tty = io::stdin().is_terminal() && io::stdout().is_terminal();
     let windows_terminal = std::env::var_os("WT_SESSION").is_some();
     if !tty {
         return (
             Replies::default().caps(false, false, windows_terminal, Geometry::default()),
             vec![],
-            false,
         );
     }
     let iterm = known_iterm(
@@ -218,15 +211,11 @@ pub fn probe(writer: &mut impl Write) -> (TerminalCaps, Vec<Event>, bool) {
     (
         replies.caps(true, iterm, windows_terminal, platform_geometry()),
         input,
-        replies.keyboard_enhancements,
     )
 }
 
 fn start(writer: &mut impl Write) -> io::Result<Instant> {
     let deadline = Instant::now() + DEADLINE;
-    if cfg!(unix) {
-        writer.write_all(KEYBOARD_QUERY)?;
-    }
     writer.write_all(QUERY)?;
     writer.flush()?;
     Ok(deadline)
@@ -484,8 +473,8 @@ fn replay(bytes: &[u8]) -> Vec<Event> {
 #[cfg(any(unix, test))]
 fn escape_event(bytes: &[u8]) -> Option<(usize, Event)> {
     use crossterm::event::{
-        KeyCode as K, KeyEvent, KeyEventKind, KeyModifiers as M, MediaKeyCode, MouseButton as B,
-        MouseEvent, MouseEventKind as E,
+        KeyCode as K, KeyEvent, KeyModifiers as M, MouseButton as B, MouseEvent,
+        MouseEventKind as E,
     };
     let ss3 = bytes.starts_with(b"\x1bO");
     let tail = bytes.strip_prefix(if ss3 { b"\x1bO" } else { b"\x1b[" })?;
@@ -537,17 +526,11 @@ fn escape_event(bytes: &[u8]) -> Option<(usize, Event)> {
     let number = args
         .next()
         .and_then(|arg| arg.split(':').next()?.parse::<u32>().ok());
-    let mut event = args.next().unwrap_or("1").split(':');
-    let modifier = event
+    let modifier = args
         .next()
-        .and_then(|arg| arg.parse::<u8>().ok())
+        .and_then(|arg| arg.split(':').next()?.parse::<u8>().ok())
         .unwrap_or(1)
         .saturating_sub(1);
-    let kind = match event.next() {
-        Some("2") => KeyEventKind::Repeat,
-        Some("3") => KeyEventKind::Release,
-        _ => KeyEventKind::Press,
-    };
     let mut mods = M::NONE;
     for (flag, bit) in [
         (M::SHIFT, 1),
@@ -590,16 +573,11 @@ fn escape_event(bytes: &[u8]) -> Option<(usize, Event)> {
             13 => K::Enter,
             27 => K::Esc,
             127 => K::Backspace,
-            57428 => K::Media(MediaKeyCode::Play),
-            57429 => K::Media(MediaKeyCode::Pause),
-            57430 => K::Media(MediaKeyCode::PlayPause),
-            57435 => K::Media(MediaKeyCode::TrackNext),
-            57436 => K::Media(MediaKeyCode::TrackPrevious),
             value => K::Char(char::from_u32(value)?),
         },
         _ => return None,
     };
-    Some((len, Event::Key(KeyEvent::new_with_kind(key, mods, kind))))
+    Some((len, Event::Key(KeyEvent::new(key, mods))))
 }
 
 #[cfg(test)]
@@ -737,33 +715,6 @@ mod tests {
         assert_eq!(
             events[3],
             Event::Paste("Песня \x1b[?64;4c\x1b]11;#ffffff\x07".into())
-        );
-    }
-
-    #[test]
-    fn keyboard_probe_keeps_media_presses_and_releases() {
-        use crossterm::event::{KeyEventKind, MediaKeyCode};
-
-        let bytes = b"\x1b[?0u\x1b[57430u\x1b[57430;1:3u";
-        let (replies, consumed) = split_replies(bytes);
-        assert!(replies.keyboard_enhancements);
-        let input: Vec<_> = bytes
-            .iter()
-            .copied()
-            .zip(consumed)
-            .filter_map(|(byte, consumed)| (!consumed).then_some(byte))
-            .collect();
-        let key = KeyCode::Media(MediaKeyCode::PlayPause);
-        assert_eq!(
-            replay(&input),
-            [
-                Event::Key(KeyEvent::new(key, KeyModifiers::NONE)),
-                Event::Key(KeyEvent::new_with_kind(
-                    key,
-                    KeyModifiers::NONE,
-                    KeyEventKind::Release
-                )),
-            ]
         );
     }
 }

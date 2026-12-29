@@ -1,24 +1,12 @@
-use crate::core::AtomicU64;
 use crate::core::audio::PcmBlock;
-use crate::core::audio::eq::OutputDsp;
 use crate::core::queue::QueueTransition;
-#[cfg(not(target_os = "android"))]
 use crate::core::types::{OutputFormatInfo, OutputMode};
-#[cfg(not(target_os = "android"))]
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-#[cfg(not(target_os = "android"))]
-use cpal::{Device, ErrorKind, SampleFormat, Stream, StreamConfig};
-#[cfg(not(target_os = "android"))]
-use crossbeam_channel::{Receiver, bounded};
+use cpal::{Device, SampleFormat, Stream, StreamConfig};
 use ringbuf::traits::{Consumer, Producer};
 use ringbuf::{HeapCons, HeapProd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-
-#[cfg(target_os = "android")]
-mod termux;
-#[cfg(target_os = "android")]
-pub use termux::{SharedOutput, list_output_devices};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 const CONSUMED: u64 = 1 << 63;
 
@@ -37,11 +25,7 @@ pub struct OutputSharedState {
     pub position_ms: AtomicU64,
     pub underruns: AtomicU64,
     pub paused: AtomicBool,
-    pub(super) eq_gains: AtomicU64,
     volume_bits: AtomicU32,
-    speed_bits: AtomicU32,
-    pub(super) normalize_loudness: AtomicBool,
-    pub(super) crossfade_secs: AtomicU32,
 }
 
 impl OutputSharedState {
@@ -55,21 +39,8 @@ impl OutputSharedState {
             position_ms: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             paused: AtomicBool::new(true),
-            eq_gains: AtomicU64::new(0),
             volume_bits: AtomicU32::new(initial_volume.clamp(0.0, 1.0).to_bits()),
-            speed_bits: AtomicU32::new(1.0f32.to_bits()),
-            normalize_loudness: AtomicBool::new(false),
-            crossfade_secs: AtomicU32::new(0),
         }
-    }
-
-    pub fn set_speed(&self, speed: f32) {
-        self.speed_bits
-            .store(speed.clamp(0.5, 2.0).to_bits(), Ordering::Relaxed);
-    }
-
-    pub fn speed(&self) -> f32 {
-        f32::from_bits(self.speed_bits.load(Ordering::Relaxed)).clamp(0.5, 2.0)
     }
 
     pub fn set_queue_revision(&self, revision: u64) {
@@ -160,7 +131,6 @@ impl OutputSharedState {
     }
 }
 
-#[cfg(not(target_os = "android"))]
 pub fn list_output_devices() -> Vec<String> {
     let host = cpal::default_host();
     let Ok(devs) = host.output_devices() else {
@@ -170,14 +140,11 @@ pub fn list_output_devices() -> Vec<String> {
         .collect()
 }
 
-#[cfg(not(target_os = "android"))]
 pub struct SharedOutput {
     _stream: Stream,
     info: OutputFormatInfo,
-    errors: Receiver<cpal::Error>,
 }
 
-#[cfg(not(target_os = "android"))]
 impl SharedOutput {
     pub fn open_by_name(
         name: Option<&str>,
@@ -198,10 +165,8 @@ impl SharedOutput {
             host.default_output_device()
         }
         .ok_or_else(|| match name {
-            Some(target) => {
-                format!("Аудиоустройство «{target}» отключено. Нажми O для выбора выхода")
-            }
-            None => "Системный аудиовыход недоступен. Нажми O для выбора выхода".to_string(),
+            Some(target) => format!("Аудиоустройство «{target}» не найдено"),
+            None => "Системный аудиовыход не найден".to_string(),
         })?;
 
         Self::open_device(device, cons, analysis_prod, shared)
@@ -217,7 +182,9 @@ impl SharedOutput {
             .description()
             .map(|d| d.name().to_string())
             .unwrap_or_else(|_| "Default Output".to_string());
-        let default_cfg = device.default_output_config().map_err(output_error)?;
+        let default_cfg = device
+            .default_output_config()
+            .map_err(|e| format!("Не удалось получить конфигурацию аудио: {e}"))?;
 
         let sample_format = default_cfg.sample_format();
         let config: StreamConfig = default_cfg.into();
@@ -239,25 +206,12 @@ impl SharedOutput {
             in_channels: channels as usize,
             current_block: None,
             block_frame_idx: 0,
-            dsp: OutputDsp::new(sample_rate),
+            smoothed_gain: 0.0,
+            ramp_step: 1.0 / ((sample_rate as f32 * 0.008).max(1.0)), // ~8 ms click-free ramp
             was_starved: false,
-            sample_rate,
-            speed_phase: 0.0,
-            prev_frame: (0.0, 0.0),
-            curr_frame: (0.0, 0.0),
-            has_curr_frame: false,
-            rms_sq: 0.0324,
-            norm_gain: 1.0,
-            fade_frames_left: 0,
-            fade_total_frames: 0,
         };
 
-        let (error_tx, errors) = bounded(1);
-        let err_fn = move |error: cpal::Error| {
-            if requires_reopen(error.kind()) {
-                let _ = error_tx.try_send(error);
-            }
-        };
+        let err_fn = |_err| {};
 
         let stream = match sample_format {
             SampleFormat::F32 => device
@@ -267,7 +221,7 @@ impl SharedOutput {
                     err_fn,
                     None,
                 )
-                .map_err(output_error)?,
+                .map_err(|e| format!("Ошибка открытия F32 потока: {e}"))?,
             SampleFormat::F64 => device
                 .build_output_stream(
                     config,
@@ -275,7 +229,7 @@ impl SharedOutput {
                     err_fn,
                     None,
                 )
-                .map_err(output_error)?,
+                .map_err(|e| format!("Ошибка открытия F64 потока: {e}"))?,
             SampleFormat::I32 => device
                 .build_output_stream(
                     config,
@@ -283,7 +237,7 @@ impl SharedOutput {
                     err_fn,
                     None,
                 )
-                .map_err(output_error)?,
+                .map_err(|e| format!("Ошибка открытия I32 потока: {e}"))?,
             SampleFormat::I16 => device
                 .build_output_stream(
                     config,
@@ -291,7 +245,7 @@ impl SharedOutput {
                     err_fn,
                     None,
                 )
-                .map_err(output_error)?,
+                .map_err(|e| format!("Ошибка открытия I16 потока: {e}"))?,
             SampleFormat::U16 => device
                 .build_output_stream(
                     config,
@@ -299,67 +253,22 @@ impl SharedOutput {
                     err_fn,
                     None,
                 )
-                .map_err(output_error)?,
+                .map_err(|e| format!("Ошибка открытия U16 потока: {e}"))?,
             other => return Err(format!("Неподдерживаемый формат вывода: {other:?}")),
         };
 
-        stream.play().map_err(output_error)?;
+        stream
+            .play()
+            .map_err(|e| format!("Не удалось запустить поток вывода: {e}"))?;
 
         Ok(Self {
             _stream: stream,
             info,
-            errors,
         })
     }
 
     pub fn info(&self) -> &OutputFormatInfo {
         &self.info
-    }
-
-    pub(super) fn take_failure(&self) -> Option<String> {
-        self.errors.try_recv().ok().map(output_error)
-    }
-}
-
-#[cfg(not(target_os = "android"))]
-fn output_error(error: cpal::Error) -> String {
-    let category = match error.kind() {
-        ErrorKind::DeviceNotAvailable => "Устройство отключено",
-        ErrorKind::HostUnavailable => "Подсистема аудиовывода недоступна",
-        ErrorKind::PermissionDenied => "Доступ к устройству запрещён",
-        ErrorKind::DeviceBusy => "Аудиоустройство занято",
-        ErrorKind::UnsupportedConfig | ErrorKind::UnsupportedOperation => {
-            "Формат вывода не поддерживается"
-        }
-        _ => "Ошибка аудиовывода",
-    };
-    format!("{category}. Нажми O для выбора выхода · {error}")
-}
-
-#[cfg(not(target_os = "android"))]
-fn requires_reopen(kind: ErrorKind) -> bool {
-    !matches!(
-        kind,
-        ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied
-    )
-}
-
-#[cfg(all(test, not(target_os = "android")))]
-#[test]
-fn advisory_stream_errors_do_not_reopen_the_output() {
-    for kind in [
-        ErrorKind::DeviceChanged,
-        ErrorKind::Xrun,
-        ErrorKind::RealtimeDenied,
-    ] {
-        assert!(!requires_reopen(kind));
-    }
-    for kind in [
-        ErrorKind::DeviceNotAvailable,
-        ErrorKind::StreamInvalidated,
-        ErrorKind::HostUnavailable,
-    ] {
-        assert!(requires_reopen(kind));
     }
 }
 
@@ -371,22 +280,36 @@ struct CallbackState {
     in_channels: usize,
     current_block: Option<PcmBlock>,
     block_frame_idx: usize,
-    dsp: OutputDsp,
+    smoothed_gain: f32,
+    ramp_step: f32,
     was_starved: bool,
-    sample_rate: u32,
-    speed_phase: f32,
-    prev_frame: (f32, f32),
-    curr_frame: (f32, f32),
-    has_curr_frame: bool,
-    rms_sq: f32,
-    norm_gain: f32,
-    fade_frames_left: u32,
-    fade_total_frames: u32,
 }
 
 impl CallbackState {
     #[inline]
-    fn pop_raw_frame(&mut self, active_gen: u64, paused: bool) -> Option<((f32, f32), u64, u64)> {
+    fn next_stereo_frame(&mut self) -> (f32, f32) {
+        let active_gen = self.shared.active_generation.load(Ordering::Acquire);
+        let paused = self.shared.paused.load(Ordering::Acquire);
+        let target_gain = if paused {
+            0.0
+        } else {
+            self.shared.target_gain()
+        };
+
+        // Smooth gain ramp to prevent clicks on pause/resume/volume change
+        if (self.smoothed_gain - target_gain).abs() <= self.ramp_step {
+            self.smoothed_gain = target_gain;
+        } else if self.smoothed_gain < target_gain {
+            self.smoothed_gain += self.ramp_step;
+        } else {
+            self.smoothed_gain -= self.ramp_step;
+        }
+
+        if paused && self.smoothed_gain <= 0.0001 {
+            return (0.0, 0.0);
+        }
+
+        // Discard stale generation blocks
         loop {
             if let Some(ref b) = self.current_block {
                 if b.generation != active_gen || self.block_frame_idx >= b.valid_frames {
@@ -406,135 +329,47 @@ impl CallbackState {
                         self.shared
                             .ended_generation
                             .store(b.generation, Ordering::Release);
-                        return None;
+                        return (0.0, 0.0);
                     }
                     self.shared
                         .current_track_id
                         .store(b.track_id, Ordering::Relaxed);
                     self.shared.position_ms.store(b.start_ms, Ordering::Relaxed);
-                    if b.is_track_start {
-                        let cf_secs = self.shared.crossfade_secs.load(Ordering::Relaxed).min(5);
-                        if cf_secs > 0 {
-                            let frames = self.sample_rate.saturating_mul(cf_secs);
-                            self.fade_total_frames = frames;
-                            self.fade_frames_left = frames;
-                        } else {
-                            self.fade_total_frames = 0;
-                            self.fade_frames_left = 0;
-                        }
-                        self.rms_sq = 0.0324;
-                        self.norm_gain = 1.0;
-                    }
                     self.current_block = Some(b);
                     self.block_frame_idx = 0;
                     if self.was_starved {
-                        self.dsp.fade_in();
+                        self.smoothed_gain = 0.0;
                         self.was_starved = false;
                     }
                     break;
                 }
                 None => {
-                    if !paused && !self.was_starved {
-                        self.shared.underruns.fetch_add(1, Ordering::Relaxed);
-                        self.was_starved = true;
+                    if !paused {
+                        if !self.was_starved {
+                            self.shared.underruns.fetch_add(1, Ordering::Relaxed);
+                            self.was_starved = true;
+                        }
                     }
-                    return None;
-                }
-            }
-        }
-
-        let b = self.current_block.as_ref()?;
-        let idx = self.block_frame_idx * self.in_channels;
-        let frame = if self.in_channels == 2 {
-            (b.samples[idx], b.samples[idx + 1])
-        } else {
-            let m = b.samples[idx];
-            (m, m)
-        };
-        let generation = b.generation;
-        let track_id = b.track_id;
-        self.block_frame_idx += 1;
-        Some((frame, generation, track_id))
-    }
-
-    #[inline]
-    fn next_stereo_frame(&mut self) -> (f32, f32) {
-        let active_gen = self.shared.active_generation.load(Ordering::Acquire);
-        let paused = self.shared.paused.load(Ordering::Acquire);
-        let target_gain = if paused {
-            0.0
-        } else {
-            self.shared.target_gain()
-        };
-
-        if self.dsp.ramp_to(target_gain) && paused {
-            return (0.0, 0.0);
-        }
-
-        let speed = self.shared.speed();
-        let ((mut l, mut r), generation, track_id) = if (speed - 1.0).abs() < 1e-4 {
-            self.speed_phase = 0.0;
-            self.has_curr_frame = false;
-            let Some((frame, block_gen, tid)) = self.pop_raw_frame(active_gen, paused) else {
-                return (0.0, 0.0);
-            };
-            (frame, block_gen, tid)
-        } else {
-            if !self.has_curr_frame {
-                let Some((frame, block_gen, tid)) = self.pop_raw_frame(active_gen, paused) else {
                     return (0.0, 0.0);
-                };
-                self.prev_frame = frame;
-                self.curr_frame = frame;
-                self.has_curr_frame = true;
-                self.speed_phase = 0.0;
-                (frame, block_gen, tid)
-            } else {
-                self.speed_phase += speed;
-                let mut last_gen = active_gen;
-                let mut last_tid = self.shared.current_track_id.load(Ordering::Relaxed);
-                while self.speed_phase >= 1.0 {
-                    self.speed_phase -= 1.0;
-                    self.prev_frame = self.curr_frame;
-                    if let Some((next, block_gen, tid)) = self.pop_raw_frame(active_gen, paused) {
-                        self.curr_frame = next;
-                        last_gen = block_gen;
-                        last_tid = tid;
-                    } else {
-                        return (0.0, 0.0);
-                    }
                 }
-                let t = self.speed_phase;
-                let l = self.prev_frame.0 + (self.curr_frame.0 - self.prev_frame.0) * t;
-                let r = self.prev_frame.1 + (self.curr_frame.1 - self.prev_frame.1) * t;
-                ((l, r), last_gen, last_tid)
             }
-        };
-
-        if self.shared.normalize_loudness.load(Ordering::Relaxed) {
-            let energy = 0.5 * (l * l + r * r);
-            self.rms_sq += (energy - self.rms_sq) * 0.0005;
-            let rms = self.rms_sq.sqrt().max(0.015);
-            let desired = (0.18 / rms).clamp(0.25, 2.5);
-            self.norm_gain += (desired - self.norm_gain) * 0.0008;
-            l = soft_limit(l * self.norm_gain);
-            r = soft_limit(r * self.norm_gain);
         }
 
-        if self.fade_frames_left > 0 && self.fade_total_frames > 0 {
-            let progress = 1.0 - (self.fade_frames_left as f32 / self.fade_total_frames as f32);
-            l *= progress;
-            r *= progress;
-            self.fade_frames_left -= 1;
+        if let Some(ref b) = self.current_block {
+            let idx = self.block_frame_idx * self.in_channels;
+            let (l, r) = if self.in_channels == 2 {
+                (b.samples[idx], b.samples[idx + 1])
+            } else {
+                let m = b.samples[idx];
+                (m, m)
+            };
+            self.block_frame_idx += 1;
+            let _ = self.analysis_prod.try_push((l, r));
+            let g = self.smoothed_gain;
+            ((l * g).clamp(-1.0, 1.0), (r * g).clamp(-1.0, 1.0))
+        } else {
+            (0.0, 0.0)
         }
-
-        let _ = self.analysis_prod.try_push((l, r));
-        self.dsp.process(
-            (l, r),
-            self.shared.eq_gains.load(Ordering::Relaxed),
-            generation,
-            track_id,
-        )
     }
 
     fn fill_f32(&mut self, data: &mut [f32]) {
@@ -553,7 +388,6 @@ impl CallbackState {
         }
     }
 
-    #[cfg(not(target_os = "android"))]
     fn fill_f64(&mut self, data: &mut [f64]) {
         let ch = self.channels.max(1);
         for frame in data.chunks_mut(ch) {
@@ -570,7 +404,6 @@ impl CallbackState {
         }
     }
 
-    #[cfg(not(target_os = "android"))]
     fn fill_i32(&mut self, data: &mut [i32]) {
         let ch = self.channels.max(1);
         let scale = i32::MAX as f64;
@@ -591,7 +424,6 @@ impl CallbackState {
         }
     }
 
-    #[cfg(not(target_os = "android"))]
     fn fill_i16(&mut self, data: &mut [i16]) {
         let ch = self.channels.max(1);
         for frame in data.chunks_mut(ch) {
@@ -610,7 +442,6 @@ impl CallbackState {
         }
     }
 
-    #[cfg(not(target_os = "android"))]
     fn fill_u16(&mut self, data: &mut [u16]) {
         let ch = self.channels.max(1);
         for frame in data.chunks_mut(ch) {
@@ -627,17 +458,6 @@ impl CallbackState {
                 frame[0] = ((((l + r) * 0.25) + 0.5) * u16::MAX as f32) as u16;
             }
         }
-    }
-}
-
-#[inline]
-fn soft_limit(sample: f32) -> f32 {
-    if sample.abs() <= 0.92 {
-        sample
-    } else {
-        let sign = sample.signum();
-        let excess = sample.abs() - 0.92;
-        sign * (0.92 + 0.08 * (excess / 0.08).tanh())
     }
 }
 
@@ -666,24 +486,16 @@ mod tests {
             in_channels: 2,
             current_block: None,
             block_frame_idx: 0,
-            dsp: OutputDsp::new(48_000),
+            smoothed_gain: 0.0,
+            ramp_step: 1.0,
             was_starved: false,
-            sample_rate: 48_000,
-            speed_phase: 0.0,
-            prev_frame: (0.0, 0.0),
-            curr_frame: (0.0, 0.0),
-            has_curr_frame: false,
-            rms_sq: 0.0324,
-            norm_gain: 1.0,
-            fade_frames_left: 0,
-            fade_total_frames: 0,
         };
         for start in (0..FFT_SIZE).step_by(BLOCK_FRAMES) {
             let mut block = PcmBlock {
                 valid_frames: BLOCK_FRAMES,
                 ..PcmBlock::default()
             };
-            for (index, stereo) in block.samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            for (index, stereo) in block.samples.chunks_exact_mut(2).enumerate() {
                 let phase = (start + index) as f32 * std::f32::consts::TAU / 48_000.0;
                 let sample = 0.014
                     * ((phase * 210.0).sin() + (phase * 1170.0).sin() + (phase * 5070.0).sin());

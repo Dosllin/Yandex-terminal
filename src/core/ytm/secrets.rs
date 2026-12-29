@@ -1,26 +1,20 @@
-use super::{
-    cookies::CookieJar,
-    oauth::{Credentials, Tokens},
-};
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::{self, Write};
+use std::io;
+#[cfg(not(windows))]
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-#[derive(Serialize, Deserialize)]
-pub enum StoredSession {
-    OAuth {
-        credentials: Credentials,
-        tokens: Tokens,
-    },
-    Cookies(CookieJar),
+#[derive(Clone, Serialize, Deserialize)]
+pub struct StoredSession {
+    pub token: String,
 }
 
 pub struct SecretStore(PathBuf);
 
 impl SecretStore {
     pub fn new(directory: &Path) -> Self {
-        Self(directory.join("ytm-session"))
+        Self(directory.join("yandex-session"))
     }
 
     pub fn load(&self) -> io::Result<Option<StoredSession>> {
@@ -47,7 +41,7 @@ impl SecretStore {
         let bytes = dpapi(&bytes, false)?;
         serde_json::from_slice(&bytes)
             .map(Some)
-            .map_err(|_| io::Error::other("Повреждён файл сессии YouTube"))
+            .map_err(|_| io::Error::other("Повреждён файл сессии Яндекс"))
     }
 
     pub fn save(&self, session: &StoredSession, persist: bool) -> io::Result<()> {
@@ -59,7 +53,14 @@ impl SecretStore {
         #[cfg(windows)]
         return crate::config::atomic_write(&self.0, &dpapi(&bytes, true)?);
         #[cfg(not(windows))]
-        crate::config::atomic_write(&self.0, &bytes)
+        {
+            let parent = self.0.parent().expect("secret directory");
+            fs::create_dir_all(parent)?;
+            let temp = PrivateDir::in_directory(parent)?;
+            let path = temp.path();
+            write_private(&path, &bytes)?;
+            fs::rename(path, &self.0)
+        }
     }
 
     pub fn clear(&self) -> io::Result<()> {
@@ -70,14 +71,12 @@ impl SecretStore {
     }
 }
 
+#[cfg(not(windows))]
 pub struct PrivateDir(PathBuf);
 
+#[cfg(not(windows))]
 impl PrivateDir {
-    pub fn temporary() -> io::Result<Self> {
-        Self::in_directory(&std::env::temp_dir())
-    }
-
-    pub(crate) fn in_directory(parent: &Path) -> io::Result<Self> {
+    fn in_directory(parent: &Path) -> io::Result<Self> {
         let path = parent.join(format!("music-cli-{:032x}", rand::random::<u128>()));
         #[cfg(unix)]
         {
@@ -92,32 +91,16 @@ impl PrivateDir {
     pub fn path(&self) -> PathBuf {
         self.0.join("session.txt")
     }
-
-    pub(crate) fn directory(&self) -> &Path {
-        &self.0
-    }
-
-    pub(crate) fn is_temporary_directory(path: &Path) -> bool {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .and_then(|name| name.strip_prefix("music-cli-"))
-            .is_some_and(|id| id.len() == 32 && id.bytes().all(|byte| byte.is_ascii_hexdigit()))
-    }
-
-    pub fn close(self) -> io::Result<()> {
-        match fs::remove_dir_all(&self.0) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        }
-    }
 }
 
+#[cfg(not(windows))]
 impl Drop for PrivateDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
 }
 
+#[cfg(not(windows))]
 pub fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let mut options = fs::OpenOptions::new();
     options.create_new(true).write(true);
@@ -183,88 +166,11 @@ fn dpapi(input: &[u8], protect: bool) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn stored_session_round_trips_and_can_be_removed() {
-        let dir = PrivateDir::temporary().unwrap();
-        let store = SecretStore::new(&dir.0);
-        let session = StoredSession::OAuth {
-            credentials: Credentials {
-                client_id: "fixture".into(),
-                client_secret: "test-secret".into(),
-            },
-            tokens: Tokens {
-                access_token: "test-token".into(),
-                refresh_token: None,
-                scope: super::super::oauth::WRITE_SCOPE.into(),
-                expires_at: 20,
-            },
-        };
-        #[cfg(unix)]
-        {
-            store.save(&session, false).unwrap();
-            assert!(store.load().unwrap().is_none());
-        }
-        store.save(&session, true).unwrap();
-        #[cfg(windows)]
-        assert!(
-            !fs::read(&store.0)
-                .unwrap()
-                .windows(10)
-                .any(|s| s == b"test-token")
-        );
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&store.0).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-        }
-        let StoredSession::OAuth { tokens, .. } = store.load().unwrap().unwrap() else {
-            panic!()
-        };
-        assert_eq!(tokens.access_token, "test-token");
-        store.clear().unwrap();
-        assert!(store.load().unwrap().is_none());
-    }
-
-    #[test]
-    fn cookie_session_is_replaced_and_read_back_by_a_fresh_store() {
-        let dir = PrivateDir::temporary().unwrap();
-        let store = SecretStore::new(&dir.0);
-        store
-            .save(&StoredSession::Cookies(CookieJar::fixture()), true)
-            .unwrap();
-        let mut legacy = serde_json::to_value(CookieJar::fixture()).unwrap();
-        legacy.as_object_mut().unwrap().remove("auth_user");
-        legacy["cookies"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("http_only");
-        let jar: CookieJar = serde_json::from_value(legacy).unwrap();
-        assert!(jar.uses_default_account());
-        store.save(&StoredSession::Cookies(jar), true).unwrap();
-        let restored = SecretStore::new(&dir.0).load().unwrap().unwrap();
-        let StoredSession::Cookies(restored) = restored else {
-            panic!("expected cookies");
-        };
-        assert!(restored.uses_default_account());
-        assert!(restored.current());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::metadata(&store.0).unwrap().permissions().mode() & 0o777,
-                0o600
-            );
-            fs::set_permissions(&store.0, fs::Permissions::from_mode(0o644)).unwrap();
-            assert!(store.load().is_err());
-            store.clear().unwrap();
-            assert!(store.load().unwrap().is_none());
-        }
-    }
+#[cfg(all(test, windows))]
+#[test]
+fn windows_session_roundtrip() {
+    let secret = b"dummy-test-token";
+    let data = dpapi(secret, true).unwrap();
+    assert!(!data.windows(secret.len()).any(|w| w == secret));
+    assert_eq!(dpapi(&data, false).unwrap(), secret);
 }

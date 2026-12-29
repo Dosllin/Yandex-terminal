@@ -1,14 +1,14 @@
 pub mod decode;
+pub mod dsp;
 #[cfg(windows)]
 pub mod exclusive;
 pub mod shared;
 
 use crate::core::queue::QueueTransition;
-use crate::core::stream::http_source::{HttpAudioError, HttpOpenOptions};
-pub mod eq;
+use crate::core::stream::http_source::{EXPIRED_URL, STREAM_NETWORK};
 use crate::core::types::{
     AnalysisConsumer, AudioCommand, AudioEvent, OutputFormatInfo, OutputMode, Playable,
-    PlaybackSnapshot, RequestId, SourceFormatInfo, TrackId, TrackSource, TransportState,
+    PlaybackSnapshot, SourceFormatInfo, TrackId, TrackSource, TransportState,
 };
 use crossbeam_channel::{Receiver, Sender, bounded};
 use decode::{DecodeStep, TrackDecoder};
@@ -18,9 +18,9 @@ use ringbuf::HeapRb;
 use ringbuf::traits::{Observer, Producer, Split};
 use shared::{OutputSharedState, SharedOutput, TransitionStatus};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const BLOCK_FRAMES: usize = 256;
 pub const MAX_CHANNELS: usize = 2;
@@ -60,7 +60,7 @@ enum ActiveOutput {
     #[cfg(windows)]
     Exclusive(ExclusiveOutput),
     #[cfg(test)]
-    Simulated(OutputFormatInfo, Option<Receiver<String>>),
+    Simulated(OutputFormatInfo),
 }
 
 impl ActiveOutput {
@@ -70,17 +70,7 @@ impl ActiveOutput {
             #[cfg(windows)]
             Self::Exclusive(e) => e.info(),
             #[cfg(test)]
-            Self::Simulated(info, _) => info,
-        }
-    }
-
-    fn take_failure(&self) -> Option<String> {
-        match self {
-            Self::Shared(output) => output.take_failure(),
-            #[cfg(windows)]
-            Self::Exclusive(output) => output.take_failure(),
-            #[cfg(test)]
-            Self::Simulated(_, errors) => errors.as_ref()?.try_recv().ok(),
+            Self::Simulated(info) => info,
         }
     }
 }
@@ -90,14 +80,12 @@ pub struct AudioEngine {
     pub evt_rx: Receiver<AudioEvent>,
     shared_state: Arc<OutputSharedState>,
     snapshot_meta: Arc<std::sync::Mutex<SnapshotMeta>>,
-    radio_cancel: Option<Arc<AtomicBool>>,
     _control_thread: Option<JoinHandle<()>>,
 }
 
 #[derive(Default, Clone)]
 struct SnapshotMeta {
     duration_ms: Option<u64>,
-    timings: Option<(Option<u128>, u128)>,
     output_format: Option<OutputFormatInfo>,
     source_format: Option<SourceFormatInfo>,
     seekable: bool,
@@ -115,38 +103,43 @@ impl AudioEngine {
 
         let shared_state = Arc::new(OutputSharedState::new(initial_volume));
         let snapshot_meta = Arc::new(std::sync::Mutex::new(SnapshotMeta::default()));
-        let (opened, fallback) = select_output(
-            initial_device.as_deref(),
-            initial_mode,
-            shared::list_output_devices,
-            |name, mode| open_output_exact(name, mode, &shared_state),
-        );
-        let (output, prod, analysis_cons, out_rate) = match opened {
-            Ok(OpenedOutput {
-                output,
-                pcm,
-                analysis,
-            }) => {
-                let info = output.info().clone();
-                let rate = info.sample_rate;
-                snapshot_meta.lock().unwrap().output_format = Some(info);
-                if let Some(reason) = fallback {
-                    let _ = evt_tx.send(AudioEvent::Error {
-                        message: format!(
-                            "{reason} · выход переключён. Нажми O для выбора устройства"
-                        ),
-                        recoverable: true,
-                    });
+        let mut fallback_msg = None;
+
+        let mut try_output = |device: Option<&str>| {
+            open_output(device, initial_mode, &shared_state).or_else(|error| {
+                if initial_mode == OutputMode::Shared {
+                    return Err(error);
                 }
-                (Some(output), pcm, analysis, rate)
-            }
-            Err(reason) => {
-                let (prod, _) = HeapRb::<PcmBlock>::new(96).split();
-                let (_, analysis) = HeapRb::<(f32, f32)>::new(16384).split();
-                let _ = evt_tx.send(AudioEvent::OutputUnavailable(reason));
-                (None, prod, analysis, 48_000)
-            }
+                let opened = open_output(device, OutputMode::Shared, &shared_state)?;
+                fallback_msg = Some(format!("Exclusive недоступен ({error}) → Shared"));
+                Ok(opened)
+            })
         };
+        let opened = match try_output(initial_device.as_deref()) {
+            Ok(opened) => opened,
+            Err(error) if initial_device.is_some() => {
+                let opened = try_output(None)?;
+                fallback_msg = Some(format!("{error} · выбран системный выход"));
+                opened
+            }
+            Err(error) => return Err(error),
+        };
+        let OpenedOutput {
+            output,
+            pcm: prod,
+            analysis: analysis_cons,
+        } = opened;
+        let out_info = output.info().clone();
+        let out_rate = out_info.sample_rate;
+        if let Ok(mut m) = snapshot_meta.lock() {
+            m.output_format = Some(out_info);
+        }
+        if let Some(message) = fallback_msg {
+            let _ = evt_tx.send(AudioEvent::Error {
+                message,
+                recoverable: true,
+            });
+        }
 
         let shared_clone = shared_state.clone();
         let meta_clone = snapshot_meta.clone();
@@ -172,7 +165,6 @@ impl AudioEngine {
                 evt_rx,
                 shared_state,
                 snapshot_meta,
-                radio_cancel: None,
                 _control_thread: Some(handle),
             },
             analysis_cons,
@@ -189,7 +181,6 @@ impl AudioEngine {
             evt_rx,
             shared_state: Arc::new(OutputSharedState::new(volume)),
             snapshot_meta: Arc::new(std::sync::Mutex::new(SnapshotMeta::default())),
-            radio_cancel: None,
             _control_thread: None,
         };
         (engine, commands, events)
@@ -216,7 +207,7 @@ impl AudioEngine {
                 cmd_rx,
                 evt_tx,
                 pcm,
-                Some(ActiveOutput::Simulated(format, None)),
+                ActiveOutput::Simulated(format),
                 shared,
                 meta,
                 |_, _, _| Err("Test output".into()),
@@ -252,7 +243,6 @@ impl AudioEngine {
                 evt_rx,
                 shared_state,
                 snapshot_meta,
-                radio_cancel: None,
                 _control_thread: Some(thread),
             },
             pull,
@@ -280,10 +270,6 @@ impl AudioEngine {
         )
     }
 
-    pub fn open_timings(&self) -> Option<(Option<u128>, u128)> {
-        self.snapshot_meta.lock().ok()?.timings
-    }
-
     pub fn snapshot(&self) -> PlaybackSnapshot {
         let meta = self
             .snapshot_meta
@@ -309,48 +295,7 @@ impl AudioEngine {
         }
     }
 
-    pub fn open(
-        &mut self,
-        playable: Playable,
-        autoplay: bool,
-        resume_ms: Option<u64>,
-        request_id: RequestId,
-        stream_open: Option<HttpOpenOptions>,
-    ) {
-        self.cancel_radio();
-        let stream_open = if matches!(playable.source, TrackSource::LiveStream { .. }) {
-            let cancel = Arc::new(AtomicBool::new(false));
-            self.radio_cancel = Some(cancel.clone());
-            Some(HttpOpenOptions {
-                cancel,
-                retry_initial_403: false,
-            })
-        } else {
-            stream_open
-        };
-        let _ = self.cmd_tx.send(AudioCommand::Open {
-            playable,
-            autoplay,
-            resume_ms,
-            request_id,
-            stream_open,
-        });
-    }
-
-    pub(crate) fn cancel_radio(&mut self) {
-        // A stalled decoder cannot drain the command queue until its read returns.
-        if let Some(cancel) = self.radio_cancel.take() {
-            cancel.store(true, Ordering::Release);
-        }
-    }
-
-    pub fn stop(&mut self) {
-        self.cancel_radio();
-        let _ = self.cmd_tx.send(AudioCommand::Stop);
-    }
-
     pub fn shutdown(&mut self) {
-        self.cancel_radio();
         let _ = self.cmd_tx.send(AudioCommand::Shutdown);
         if let Some(h) = self._control_thread.take() {
             let _ = h.join();
@@ -370,76 +315,7 @@ struct OpenedOutput {
     analysis: AnalysisConsumer,
 }
 
-fn select_output<T>(
-    preferred: Option<&str>,
-    mode: OutputMode,
-    devices: impl FnOnce() -> Vec<String>,
-    mut open: impl FnMut(Option<&str>, OutputMode) -> Result<T, String>,
-) -> (Result<T, String>, Option<String>) {
-    let mut first_error = None;
-    let try_endpoint = |name,
-                        open: &mut dyn FnMut(Option<&str>, OutputMode) -> Result<T, String>,
-                        first_error: &mut Option<String>| {
-        match open(name, mode) {
-            Ok(output) => Some(output),
-            Err(error) => {
-                first_error.get_or_insert(error);
-                if mode == OutputMode::Exclusive {
-                    open(name, OutputMode::Shared).ok()
-                } else {
-                    None
-                }
-            }
-        }
-    };
-    if let Some(name) = preferred
-        && let Some(output) = try_endpoint(Some(name), &mut open, &mut first_error)
-    {
-        return (Ok(output), first_error);
-    }
-    if let Some(output) = try_endpoint(None, &mut open, &mut first_error) {
-        return (Ok(output), first_error);
-    }
-    let devices = devices();
-    for device in &devices {
-        if Some(device.as_str()) != preferred
-            && let Some(output) = try_endpoint(Some(device.as_str()), &mut open, &mut first_error)
-        {
-            return (Ok(output), first_error);
-        }
-    }
-    let reason = first_error.unwrap_or_default();
-    let message = if devices.is_empty() {
-        format!("Нет устройств вывода · {reason}")
-    } else {
-        reason
-    };
-    (Err(message), None)
-}
-
 fn open_output(
-    device_name: Option<&str>,
-    mode: OutputMode,
-    shared: &Arc<OutputSharedState>,
-) -> Result<OpenedOutput, String> {
-    if device_name.is_some() {
-        return open_output_exact(device_name, mode, shared);
-    }
-    // Preserve the requested mode for manual switching. Automatic recovery
-    // can separately retry in Shared when Exclusive is unavailable.
-    let first = open_output_exact(None, mode, shared);
-    if first.is_ok() {
-        return first;
-    }
-    for device in shared::list_output_devices() {
-        if let Ok(output) = open_output_exact(Some(&device), mode, shared) {
-            return Ok(output);
-        }
-    }
-    first
-}
-
-fn open_output_exact(
     device_name: Option<&str>,
     mode: OutputMode,
     shared: &Arc<OutputSharedState>,
@@ -482,15 +358,9 @@ fn reconnect_track(
     format: &OutputFormatInfo,
     position: u64,
     icy_tx: Sender<String>,
-    radio_open: Option<&HttpOpenOptions>,
-) -> Result<(TrackDecoder, u64), decode::DecodeError> {
-    let mut decoder = TrackDecoder::open_with_options(
-        playable,
-        format.sample_rate,
-        format.channels,
-        Some(icy_tx),
-        radio_open,
-    )?;
+) -> Result<(TrackDecoder, u64), String> {
+    let mut decoder =
+        TrackDecoder::open(playable, format.sample_rate, format.channels, Some(icy_tx))?;
     let position = if position > 0 && decoder.capabilities().seekable {
         decoder.seek_ms(position)?
     } else {
@@ -503,7 +373,7 @@ fn run_control_loop(
     cmd_rx: Receiver<AudioCommand>,
     evt_tx: Sender<AudioEvent>,
     mut prod: ringbuf::HeapProd<PcmBlock>,
-    initial_output: Option<ActiveOutput>,
+    initial_output: ActiveOutput,
     shared: Arc<OutputSharedState>,
     meta: Arc<std::sync::Mutex<SnapshotMeta>>,
     open_output: impl Fn(
@@ -512,33 +382,22 @@ fn run_control_loop(
         &Arc<OutputSharedState>,
     ) -> Result<OpenedOutput, String>,
 ) {
-    let mut out_info = initial_output
-        .as_ref()
-        .map(|output| output.info().clone())
-        .unwrap_or(OutputFormatInfo {
-            device_name: String::new(),
-            sample_rate: 48_000,
-            channels: 2,
-            mode: OutputMode::Shared,
-        });
-    let mut output = initial_output;
+    let mut out_info = initial_output.info().clone();
+    let mut output = Some(initial_output);
     let mut current: Option<TrackDecoder> = None;
     let mut current_playable: Option<Playable> = None;
-    let mut radio_open: Option<HttpOpenOptions> = None;
-    let cancelled = |options: &Option<HttpOpenOptions>| {
-        options
-            .as_ref()
-            .is_some_and(|options| options.cancel.load(Ordering::Acquire))
-    };
     let mut primed: Option<(QueueTransition, Playable, TrackDecoder)> = None;
     let mut pending_transition: Option<(QueueTransition, Playable, TrackDecoder)> = None;
+    let mut eq = dsp::Eq::default();
+    let mut fade_ms = 0u64;
+    let mut overlap = None::<u64>;
+    let (ready_tx, ready_rx) = bounded::<(QueueTransition, Playable, TrackDecoder)>(2);
+    let mut waiting = None;
     let mut active_request_id = 0;
     let mut generation: u64 = 1;
     let mut playing = false;
     let mut active_track_id: Option<TrackId> = None;
     let mut last_reported_ended_gen: u64 = 0;
-    let mut end_queued = false;
-    let mut last_recovery: Option<Instant> = None;
 
     let (icy_tx, icy_rx) = bounded::<String>(16);
 
@@ -572,7 +431,7 @@ fn run_control_loop(
 
         let first_cmd = if pending_transition.is_some() {
             cmd_rx.recv_timeout(Duration::from_millis(1)).ok()
-        } else if current.is_some() && playing && !end_queued && prod.vacant_len() > 4 {
+        } else if current.is_some() && playing && prod.vacant_len() > 4 {
             cmd_rx.try_recv().ok()
         } else {
             cmd_rx.recv_timeout(poll_timeout).ok()
@@ -593,7 +452,6 @@ fn run_control_loop(
                     let capabilities = decoder.capabilities();
                     let source_format = decoder.source_format().clone();
                     active_track_id = Some(playable.track_id);
-                    radio_open = None;
                     current_playable = Some(playable);
                     current = Some(decoder);
                     if let Ok(mut m) = meta.lock() {
@@ -614,15 +472,6 @@ fn run_control_loop(
             }
         }
 
-        // A manual switch takes priority over an error from the output it replaces.
-        if !cmds
-            .iter()
-            .any(|cmd| matches!(cmd, AudioCommand::SetDevice { .. }))
-            && let Some(reason) = output.as_ref().and_then(ActiveOutput::take_failure)
-        {
-            cmds.push(AudioCommand::RecoverOutput(reason));
-        }
-
         for cmd in cmds {
             match cmd {
                 AudioCommand::Shutdown => {
@@ -630,24 +479,13 @@ fn run_control_loop(
                     should_exit = true;
                     break;
                 }
+                AudioCommand::Studio(bands, fade) => {
+                    eq.configure(out_info.sample_rate, bands);
+                    fade_ms = fade.min(5) as u64 * 1000;
+                }
+                AudioCommand::Normalize(enabled) => eq.normalize = enabled,
                 AudioCommand::SetVolume(v) => {
                     pending_vol = Some(v.clamp(0.0, 1.0));
-                }
-                AudioCommand::SetEqualizer(settings) => {
-                    shared
-                        .eq_gains
-                        .store(settings.packed_gains(), Ordering::Relaxed);
-                }
-                AudioCommand::SetPlaybackSpeed(speed) => {
-                    shared.set_speed(speed);
-                }
-                AudioCommand::SetNormalizeLoudness(enabled) => {
-                    shared.normalize_loudness.store(enabled, Ordering::Relaxed);
-                }
-                AudioCommand::SetCrossfadeSecs(secs) => {
-                    shared
-                        .crossfade_secs
-                        .store(u32::from(secs.min(5)), Ordering::Relaxed);
                 }
                 AudioCommand::Seek {
                     target_ms,
@@ -656,9 +494,6 @@ fn run_control_loop(
                     pending_seek = Some((target_ms, request_id));
                 }
                 AudioCommand::SetPaused(p) => {
-                    if output.is_none() {
-                        continue;
-                    }
                     playing = !p;
                     shared.paused.store(p, Ordering::Release);
                     if current.is_some() {
@@ -673,45 +508,19 @@ fn run_control_loop(
                         );
                     }
                 }
-                command @ (AudioCommand::SetDevice { .. } | AudioCommand::RecoverOutput(_)) => {
-                    let (request_id, device_name, mode, reason) = match command {
-                        AudioCommand::SetDevice {
-                            request_id,
-                            device_name,
-                            mode,
-                        } => (Some(request_id), device_name, mode, None),
-                        AudioCommand::RecoverOutput(reason) => {
-                            (None, None, out_info.mode, Some(reason))
-                        }
-                        _ => unreachable!(),
-                    };
+                AudioCommand::SetDevice {
+                    request_id,
+                    device_name,
+                    mode,
+                } => {
                     let was_paused = shared.paused.swap(true, Ordering::AcqRel);
-                    let mut released = false;
-                    let mut opened = if reason.is_some() {
-                        drop(output.take());
-                        released = true;
-                        if last_recovery.is_some_and(|last| last.elapsed() < Duration::from_secs(2))
-                        {
-                            Err("Аудиовыход повторно отключился".into())
-                        } else {
-                            last_recovery = Some(Instant::now());
-                            open_output(None, mode, &shared).or_else(|error| {
-                                if mode == OutputMode::Shared {
-                                    Err(error)
-                                } else {
-                                    open_output(None, OutputMode::Shared, &shared)
-                                }
-                            })
-                        }
-                    } else {
-                        open_output(device_name.as_deref(), mode, &shared)
-                    };
+                    let mut opened = open_output(device_name.as_deref(), mode, &shared);
                     let mut resume_ms = shared.position_ms.load(Ordering::Acquire);
 
                     // Exclusive WASAPI can require the current client to release the endpoint.
                     // Try opening alongside it first, so an unavailable endpoint usually leaves
                     // the old stream and its buffered PCM intact.
-                    if cfg!(windows)
+                    let released = if cfg!(windows)
                         && opened.is_err()
                         && output.is_some()
                         && (mode == OutputMode::Exclusive || out_info.mode == OutputMode::Exclusive)
@@ -722,13 +531,15 @@ fn run_control_loop(
                         drop(output.take());
                         resume_ms = shared.position_ms.load(Ordering::Acquire);
                         opened = open_output(device_name.as_deref(), mode, &shared);
-                        released = true;
-                    }
+                        true
+                    } else {
+                        false
+                    };
 
                     let playing_track = current_playable.as_ref().filter(|_| {
-                        !cancelled(&radio_open)
-                            && shared.ended_generation.load(Ordering::Acquire) != generation
-                            && (current.is_some() || playing)
+                        current.is_some()
+                            || playing
+                            || meta.lock().is_ok_and(|m| m.state == TransportState::Paused)
                     });
                     let switched = opened.and_then(|opened| {
                         let resumed = playing_track
@@ -738,37 +549,27 @@ fn run_control_loop(
                                     opened.output.info(),
                                     resume_ms,
                                     icy_tx.clone(),
-                                    radio_open.as_ref(),
                                 )
                             })
-                            .transpose();
-                        match resumed {
-                            _ if cancelled(&radio_open) => Ok((opened, None, None)),
-                            Ok(resumed) => Ok((opened, resumed, None)),
-                            Err(error) if reason.is_some() => Ok((opened, None, Some(error))),
-                            Err(error) => Err(format!("Не удалось восстановить трек: {error}")),
-                        }
+                            .transpose()
+                            .map_err(|error| format!("Не удалось восстановить трек: {error}"))?;
+                        Ok((opened, resumed))
                     });
 
                     match switched {
-                        Ok((opened, resumed, source_error)) => {
+                        Ok((opened, resumed)) => {
                             // Drop the old callback before changing its generation or position.
                             out_info = opened.output.info().clone();
-                            drop(output.replace(opened.output));
+                            output = Some(opened.output);
                             prod = opened.pcm;
-                            let ended = shared.ended_generation.load(Ordering::Acquire)
-                                == generation
-                                && last_reported_ended_gen != generation;
                             generation += 1;
-                            if ended {
-                                shared.ended_generation.store(generation, Ordering::Release);
-                            }
                             shared
                                 .active_generation
                                 .store(generation, Ordering::Release);
                             primed = None;
+                            waiting = None;
+                            overlap = None;
                             pending_transition = None;
-                            end_queued = ended;
                             let mut restarted_vod = false;
                             if let Some((decoder, position)) = resumed {
                                 let caps = decoder.capabilities();
@@ -788,36 +589,12 @@ fn run_control_loop(
                             if let Ok(mut m) = meta.lock() {
                                 m.output_format = Some(out_info.clone());
                             }
-                            shared
-                                .paused
-                                .store(was_paused || source_error.is_some(), Ordering::Release);
-                            if let Some(request_id) = request_id {
-                                last_recovery = None;
-                                let _ = evt_tx.send(AudioEvent::DeviceConfirmed {
-                                    request_id,
-                                    format: out_info.clone(),
-                                    analysis: opened.analysis,
-                                });
-                            } else if let Some(reason) = reason {
-                                let _ = evt_tx.send(AudioEvent::OutputRecovered {
-                                    format: out_info.clone(),
-                                    analysis: opened.analysis,
-                                    reason,
-                                });
-                            }
-                            if let Some(error) = source_error {
-                                report_source_error(
-                                    &evt_tx,
-                                    error,
-                                    active_request_id,
-                                    active_track_id.unwrap_or(0),
-                                    resume_ms,
-                                    playing,
-                                );
-                                current = None;
-                                playing = false;
-                                set_state(TransportState::Stopped, &meta, &evt_tx);
-                            }
+                            shared.paused.store(was_paused, Ordering::Release);
+                            let _ = evt_tx.send(AudioEvent::DeviceConfirmed {
+                                request_id,
+                                format: out_info.clone(),
+                                analysis: opened.analysis,
+                            });
                             if restarted_vod {
                                 let _ = evt_tx.send(AudioEvent::Error {
                                     message:
@@ -829,7 +606,7 @@ fn run_control_loop(
                         }
                         Err(mut message) => {
                             let mut analysis = None;
-                            if released && reason.is_none() {
+                            if released {
                                 match open_output(
                                     Some(&out_info.device_name),
                                     out_info.mode,
@@ -840,9 +617,6 @@ fn run_control_loop(
                                         prod = restored.pcm;
                                         output = Some(restored.output);
                                         analysis = Some(restored.analysis);
-                                        end_queued = false;
-                                        primed = None;
-                                        pending_transition = None;
                                         generation += 1;
                                         shared
                                             .active_generation
@@ -864,6 +638,13 @@ fn run_control_loop(
                                         message.push_str(&format!(
                                             " · прежний выход недоступен: {error}"
                                         ));
+                                        playing = false;
+                                        current = None;
+                                        primed = None;
+                                        waiting = None;
+                                        overlap = None;
+                                        pending_transition = None;
+                                        set_state(TransportState::Stopped, &meta, &evt_tx);
                                     }
                                 }
                             }
@@ -874,27 +655,12 @@ fn run_control_loop(
                             shared
                                 .paused
                                 .store(was_paused || active.is_none(), Ordering::Release);
-                            if active.is_none() {
-                                playing = false;
-                                primed = None;
-                                pending_transition = None;
-                                end_queued = false;
-                                if current.is_some() {
-                                    set_state(TransportState::Paused, &meta, &evt_tx);
-                                }
-                            }
-                            if let Some(request_id) = request_id {
-                                let _ = evt_tx.send(AudioEvent::DeviceFailed {
-                                    request_id,
-                                    active,
-                                    analysis,
-                                    message,
-                                });
-                            } else if let Some(reason) = reason {
-                                let _ = evt_tx.send(AudioEvent::OutputUnavailable(format!(
-                                    "{reason} · {message}"
-                                )));
-                            }
+                            let _ = evt_tx.send(AudioEvent::DeviceFailed {
+                                request_id,
+                                active,
+                                analysis,
+                                message,
+                            });
                         }
                     }
                 }
@@ -908,10 +674,10 @@ fn run_control_loop(
                     shared.position_ms.store(0, Ordering::Release);
                     current = None;
                     current_playable = None;
-                    radio_open = None;
                     primed = None;
+                    waiting = None;
+                    overlap = None;
                     pending_transition = None;
-                    end_queued = false;
                     active_track_id = None;
                     playing = false;
                     if let Ok(mut m) = meta.lock() {
@@ -926,13 +692,31 @@ fn run_control_loop(
                     transition,
                 } => {
                     primed = None;
-                    if let (Some(p), Some(transition)) = (playable, transition)
-                        && transition.queue_revision == shared.current_queue_revision()
-                        && matches!(p.source, crate::core::types::TrackSource::Local(_))
-                        && let Ok(dec) =
-                            TrackDecoder::open(&p, out_info.sample_rate, out_info.channels, None)
+                    waiting = None;
+                    overlap = None;
+                    if let (Some(p), Some(tr)) = (playable, transition)
+                        && tr.queue_revision == shared.current_queue_revision()
                     {
-                        primed = Some((transition, p, dec));
+                        let (rate, ch) = (out_info.sample_rate, out_info.channels);
+                        if matches!(p.source, TrackSource::Local(_)) {
+                            if let Ok(dec) = TrackDecoder::open(&p, rate, ch, None) {
+                                primed = Some((tr, p, dec));
+                            }
+                        } else if matches!(p.source, TrackSource::HttpVod { .. }) {
+                            waiting = Some(tr);
+                            let tx = ready_tx.clone();
+                            let state = shared.clone();
+                            let _ = std::thread::Builder::new().name("next-audio".into()).spawn(
+                                move || {
+                                    if let Ok(mut dec) = TrackDecoder::open(&p, rate, ch, None)
+                                        && tr.queue_revision == state.current_queue_revision()
+                                        && dec.buffer_start(6).is_ok()
+                                    {
+                                        let _ = tx.send((tr, p, dec));
+                                    }
+                                },
+                            );
+                        }
                     }
                 }
                 AudioCommand::Open {
@@ -940,69 +724,51 @@ fn run_control_loop(
                     autoplay,
                     resume_ms,
                     request_id,
-                    stream_open,
                 } => {
-                    let is_radio = matches!(playable.source, TrackSource::LiveStream { .. });
-                    if is_radio && cancelled(&stream_open) {
-                        continue;
-                    }
-                    radio_open = if is_radio { stream_open.clone() } else { None };
                     pending_seek = None;
                     active_request_id = request_id;
                     pending_transition = None;
-                    end_queued = false;
                     generation += 1;
                     shared
                         .active_generation
                         .store(generation, Ordering::Release);
                     shared.paused.store(true, Ordering::Release);
                     primed = None;
+                    waiting = None;
+                    overlap = None;
                     set_state(TransportState::Buffering, &meta, &evt_tx);
-                    if let Ok(mut meta) = meta.lock() {
-                        meta.timings = None;
-                    }
 
-                    let opened = TrackDecoder::open_with_options(
+                    let opened = TrackDecoder::open(
                         &playable,
                         out_info.sample_rate,
                         out_info.channels,
                         Some(icy_tx.clone()),
-                        stream_open.as_ref(),
                     )
                     .and_then(|mut decoder| {
-                        let decode_started = Instant::now();
                         let position = if let Some(target) = resume_ms
                             && decoder.capabilities().seekable
                         {
-                            decoder.seek_ms(target)?
+                            decoder.seek_ms(target).map_err(|error| {
+                                format!("Не удалось восстановить позицию: {error}")
+                            })?
                         } else {
                             0
                         };
                         for _ in 0..16 {
-                            if output.is_none() || prod.vacant_len() == 0 {
+                            if prod.vacant_len() == 0 {
                                 break;
                             }
                             match decoder.next_block(generation) {
-                                DecodeStep::Block(block) => {
+                                DecodeStep::Block(mut block) => {
+                                    eq.apply(&mut block, out_info.sample_rate, out_info.channels);
                                     let _ = prod.try_push(block);
                                 }
                                 DecodeStep::Eof => break,
                                 DecodeStep::Error(error) => return Err(error),
                             }
                         }
-                        if let Ok(mut meta) = meta.lock() {
-                            meta.timings = Some((
-                                decoder.http_open_ms,
-                                decoder.decode_ms + decode_started.elapsed().as_millis(),
-                            ));
-                        }
                         Ok((decoder, position))
                     });
-                    if cancelled(&radio_open) {
-                        current = None;
-                        current_playable = None;
-                        continue;
-                    }
                     match opened {
                         Ok((dec, position)) => {
                             let caps = dec.capabilities();
@@ -1020,8 +786,8 @@ fn run_control_loop(
                             }
                             current = Some(dec);
 
-                            playing = autoplay && output.is_some();
-                            shared.paused.store(!playing, Ordering::Release);
+                            playing = autoplay;
+                            shared.paused.store(!autoplay, Ordering::Release);
                             let _ = evt_tx.send(AudioEvent::Opened {
                                 track_id: playable.track_id,
                                 capabilities: caps,
@@ -1030,7 +796,7 @@ fn run_control_loop(
                                 request_id,
                             });
                             set_state(
-                                if playing {
+                                if autoplay {
                                     TransportState::Playing
                                 } else {
                                     TransportState::Paused
@@ -1047,7 +813,7 @@ fn run_control_loop(
                             set_state(TransportState::Stopped, &meta, &evt_tx);
                             report_source_error(
                                 &evt_tx,
-                                e,
+                                format!("Не удалось открыть поток: {e}"),
                                 request_id,
                                 playable.track_id,
                                 resume_ms.unwrap_or(0),
@@ -1072,7 +838,8 @@ fn run_control_loop(
         {
             pending_transition = None;
             primed = None;
-            end_queued = false;
+            waiting = None;
+            overlap = None;
             generation += 1;
             shared
                 .active_generation
@@ -1086,16 +853,15 @@ fn run_control_loop(
                     });
                 }
                 Err(e) => {
-                    let source_failed = matches!(&e, decode::DecodeError::Http(_));
                     report_source_error(
                         &evt_tx,
-                        e,
+                        format!("Ошибка перемотки: {e}"),
                         active_request_id,
                         active_track_id.unwrap_or(0),
                         shared.position_ms.load(Ordering::Acquire),
                         playing,
                     );
-                    if source_failed {
+                    if e.contains(EXPIRED_URL) || e.contains(STREAM_NETWORK) {
                         current = None;
                         playing = false;
                         shared.paused.store(true, Ordering::Release);
@@ -1108,8 +874,6 @@ fn run_control_loop(
         let ended_gen = shared.ended_generation.load(Ordering::Acquire);
         if ended_gen == generation && ended_gen != last_reported_ended_gen {
             last_reported_ended_gen = ended_gen;
-            current = None;
-            end_queued = false;
             if let Some(tid) = active_track_id {
                 playing = false;
                 shared.paused.store(true, Ordering::Release);
@@ -1121,19 +885,37 @@ fn run_control_loop(
             }
         }
 
-        if output.is_some() && current.is_some() && pending_transition.is_none() && !end_queued {
+        while let Ok((tr, p, dec)) = ready_rx.try_recv() {
+            if waiting == Some(tr) && tr.queue_revision == shared.current_queue_revision() {
+                waiting = None;
+                primed = Some((tr, p, dec));
+            }
+        }
+        if current.is_some() && pending_transition.is_none() {
             let mut pushed = 0;
             while prod.vacant_len() > 0 && pushed < 8 {
                 let step = match current.as_mut() {
                     Some(d) => d.next_block(generation),
                     None => break,
                 };
-                if cancelled(&radio_open) {
-                    current = None;
-                    break;
-                }
                 match step {
-                    DecodeStep::Block(b) => {
+                    DecodeStep::Block(mut b) => {
+                        if let Some((tr, _, next)) = primed.as_mut()
+                            && tr.queue_revision == shared.current_queue_revision()
+                            && let Some(duration) =
+                                current.as_ref().and_then(|d| d.capabilities().duration_ms)
+                            && let Some(next_len) = next.capabilities().duration_ms
+                        {
+                            let window = fade_ms.min(duration / 2).min(next_len / 2);
+                            let remaining = duration.saturating_sub(b.start_ms);
+                            if window > 0 && remaining <= window {
+                                let span = *overlap.get_or_insert(remaining.max(1));
+                                if let DecodeStep::Block(other) = next.next_block(generation) {
+                                    dsp::blend(&mut b, &other, 1. - remaining as f32 / span as f32);
+                                }
+                            }
+                        }
+                        eq.apply(&mut b, out_info.sample_rate, out_info.channels);
                         if prod.try_push(b).is_err() {
                             break;
                         }
@@ -1144,6 +926,8 @@ fn run_control_loop(
                             && let DecodeStep::Block(mut block) = decoder.next_block(generation)
                             && shared.arm_transition(transition)
                         {
+                            overlap = None;
+                            eq.apply(&mut block, out_info.sample_rate, out_info.channels);
                             block.transition = Some(transition);
                             let _ = prod.try_push(block);
                             pending_transition = Some((transition, playable, decoder));
@@ -1155,7 +939,7 @@ fn run_control_loop(
                                 ..PcmBlock::default()
                             };
                             let _ = prod.try_push(eof_block);
-                            end_queued = true;
+                            current = None;
                         }
                         break;
                     }
@@ -1184,65 +968,34 @@ fn run_control_loop(
 
 fn report_source_error(
     events: &Sender<AudioEvent>,
-    error: decode::DecodeError,
+    message: String,
     request_id: u64,
     track_id: TrackId,
     position_ms: u64,
     autoplay: bool,
 ) {
-    if !matches!(error, decode::DecodeError::Http(HttpAudioError::Cancelled)) {
-        let _ = events.send(AudioEvent::SourceFailed {
-            error,
+    let network = message.contains(STREAM_NETWORK);
+    let event = if network || message.contains(EXPIRED_URL) {
+        AudioEvent::SourceRetry {
+            network,
             request_id,
             track_id,
             position_ms,
             autoplay,
-        });
-    }
+        }
+    } else {
+        AudioEvent::Error {
+            message,
+            recoverable: true,
+        }
+    };
+    let _ = events.send(event);
 }
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn startup_uses_preferred_then_default_then_first_working_endpoint() {
-        let mut calls = Vec::new();
-        let (output, warning) = super::select_output(
-            Some("missing DAC"),
-            super::OutputMode::Shared,
-            || vec!["broken DAC".into(), "working DAC".into(), "other".into()],
-            |name, _| {
-                calls.push(name.map(str::to_owned));
-                match name {
-                    Some("working DAC") => Ok("working DAC"),
-                    _ => Err("device disconnected".into()),
-                }
-            },
-        );
-        assert_eq!(output.unwrap(), "working DAC");
-        assert_eq!(warning.as_deref(), Some("device disconnected"));
-        assert_eq!(
-            calls,
-            [
-                Some("missing DAC".into()),
-                None,
-                Some("broken DAC".into()),
-                Some("working DAC".into())
-            ]
-        );
-    }
-
-    #[test]
-    fn startup_survives_no_devices_and_reports_the_error() {
-        let (output, _) =
-            super::select_output(None, super::OutputMode::Shared, Vec::new, |_, _| {
-                Err::<(), _>("unavailable".into())
-            });
-        assert!(output.unwrap_err().contains("Нет устройств вывода"));
-    }
-
     use super::*;
     use crate::core::fft::{AudioAnalyzer, FFT_SIZE};
-    use crate::core::library::tests::TestLibrary;
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
@@ -1262,15 +1015,12 @@ mod tests {
                 let sample = (std::f32::consts::TAU * 1300.0 * t).sin() * 0.6;
                 producer.try_push((sample, sample)).unwrap();
             }
-            Ok(ActiveOutput::Simulated(
-                OutputFormatInfo {
-                    device_name: device_name.into(),
-                    sample_rate,
-                    channels: 2,
-                    mode,
-                },
-                None,
-            ))
+            Ok(ActiveOutput::Simulated(OutputFormatInfo {
+                device_name: device_name.into(),
+                sample_rate,
+                channels: 2,
+                mode,
+            }))
         })
     }
 
@@ -1300,7 +1050,7 @@ mod tests {
                 cmd_rx,
                 evt_tx,
                 initial.pcm,
-                Some(initial.output),
+                initial.output,
                 shared,
                 meta,
                 simulated_output,
@@ -1371,7 +1121,7 @@ mod tests {
                 cmd_rx,
                 evt_tx,
                 initial.pcm,
-                Some(initial.output),
+                initial.output,
                 shared,
                 meta,
                 |device, mode, shared| {
@@ -1434,234 +1184,6 @@ mod tests {
     }
 
     #[test]
-    fn output_loss_recovers_on_the_default_or_pauses_for_manual_selection() {
-        let path = std::env::temp_dir().join(format!("music-cli-dac-{}.wav", std::process::id()));
-        std::fs::write(&path, wave_fixture()).unwrap();
-
-        for (autoplay, default_available) in [(true, true), (false, true), (true, false)] {
-            let (cmd_tx, cmd_rx) = bounded(8);
-            let (evt_tx, evt_rx) = bounded(16);
-            let (failure_tx, failure_rx) = bounded(1);
-            let shared = Arc::new(OutputSharedState::new(1.0));
-            let meta = Arc::new(std::sync::Mutex::new(SnapshotMeta::default()));
-            let mut initial =
-                simulated_output(Some("USB DAC"), OutputMode::Shared, &shared).unwrap();
-            let ActiveOutput::Simulated(_, errors) = &mut initial.output else {
-                unreachable!()
-            };
-            *errors = Some(failure_rx);
-            let worker = std::thread::spawn({
-                let shared = shared.clone();
-                let meta = meta.clone();
-                move || {
-                    run_control_loop(
-                        cmd_rx,
-                        evt_tx,
-                        initial.pcm,
-                        Some(initial.output),
-                        shared,
-                        meta,
-                        |device, mode, shared| {
-                            if device.is_none() && !default_available {
-                                return Err("нет системного выхода".into());
-                            }
-                            simulated_output(device, mode, shared)
-                        },
-                    );
-                }
-            });
-            let playing_state = if autoplay {
-                TransportState::Playing
-            } else {
-                TransportState::Paused
-            };
-            let wait = |predicate: fn(&AudioEvent) -> bool| {
-                let deadline = Instant::now() + Duration::from_secs(2);
-                loop {
-                    let event = evt_rx.recv_deadline(deadline).unwrap();
-                    if predicate(&event) {
-                        break event;
-                    }
-                }
-            };
-            cmd_tx
-                .send(AudioCommand::Open {
-                    playable: Playable {
-                        track_id: 7,
-                        source: TrackSource::Local(path.clone()),
-                        title: "fixture".into(),
-                        artist: String::new(),
-                        duration_ms: Some(2000),
-                    },
-                    autoplay,
-                    resume_ms: Some(1200),
-                    request_id: 9,
-                    stream_open: None,
-                })
-                .unwrap();
-            assert!(matches!(
-                evt_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-                AudioEvent::TransportChanged(TransportState::Buffering)
-            ));
-            assert!(matches!(
-                evt_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-                AudioEvent::Opened { .. }
-            ));
-            assert!(
-                matches!(evt_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
-                AudioEvent::TransportChanged(state) if state == playing_state)
-            );
-            let generation = shared.active_generation.load(Ordering::Acquire);
-            failure_tx.send("DAC отключён".into()).unwrap();
-
-            if default_available {
-                let AudioEvent::OutputRecovered {
-                    format,
-                    analysis,
-                    reason,
-                } = wait(|event| matches!(event, AudioEvent::OutputRecovered { .. }))
-                else {
-                    unreachable!()
-                };
-                assert_eq!(format.device_name, "Default");
-                assert_eq!(reason, "DAC отключён");
-                strongest_band(&mut AudioAnalyzer::new(analysis, format.sample_rate));
-                assert_eq!(meta.lock().unwrap().state, playing_state);
-                assert_eq!(shared.paused.load(Ordering::Acquire), !autoplay);
-            } else {
-                let AudioEvent::OutputUnavailable(reason) =
-                    wait(|event| matches!(event, AudioEvent::OutputUnavailable(_)))
-                else {
-                    unreachable!()
-                };
-                assert!(reason.contains("нет системного выхода"));
-                assert!(meta.lock().unwrap().output_format.is_none());
-                assert_eq!(meta.lock().unwrap().state, TransportState::Paused);
-                assert!(shared.paused.load(Ordering::Acquire));
-                cmd_tx.send(AudioCommand::SetPaused(false)).unwrap();
-                cmd_tx
-                    .send(AudioCommand::SetDevice {
-                        request_id: 10,
-                        device_name: Some("USB DAC".into()),
-                        mode: OutputMode::Shared,
-                    })
-                    .unwrap();
-                wait(|event| matches!(event, AudioEvent::DeviceConfirmed { request_id: 10, .. }));
-                assert_eq!(meta.lock().unwrap().state, TransportState::Paused);
-                assert!(shared.paused.load(Ordering::Acquire));
-                cmd_tx.send(AudioCommand::SetPaused(false)).unwrap();
-                wait(|event| {
-                    matches!(event, AudioEvent::TransportChanged(TransportState::Playing))
-                });
-            }
-            assert_eq!(shared.position_ms.load(Ordering::Acquire), 1200);
-            assert_eq!(shared.current_track_id.load(Ordering::Acquire), 7);
-            assert!(shared.active_generation.load(Ordering::Acquire) > generation);
-            cmd_tx.send(AudioCommand::Shutdown).unwrap();
-            worker.join().unwrap();
-        }
-
-        std::fs::remove_file(path).unwrap();
-    }
-
-    fn stalled_radio(
-        send_headers: bool,
-        audio: Vec<u8>,
-    ) -> (Playable, Receiver<()>, Sender<()>, JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/radio", listener.local_addr().unwrap());
-        let (ready, ready_rx) = bounded(1);
-        let (release, release_rx) = bounded::<()>(0);
-        let worker = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            socket
-                .set_read_timeout(Some(Duration::from_secs(3)))
-                .unwrap();
-            for line in BufReader::new(&mut socket).lines() {
-                if line.unwrap().is_empty() {
-                    break;
-                }
-            }
-            if send_headers {
-                socket
-                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n\r\n")
-                    .unwrap();
-                socket.write_all(&audio).unwrap();
-            }
-            ready.send(()).unwrap();
-            // Keep the connection open until the assertion has run, with a fallback
-            // deadline so a regression cannot leave the test blocked forever.
-            let _ = release_rx.recv_timeout(Duration::from_secs(8));
-        });
-        let radio = Playable {
-            track_id: 1,
-            source: TrackSource::LiveStream {
-                url,
-                station_name: "Fixture Radio".into(),
-                station_uuid: None,
-            },
-            title: "Fixture Radio".into(),
-            artist: String::new(),
-            duration_ms: None,
-        };
-        (radio, ready_rx, release, worker)
-    }
-
-    #[test]
-    fn stalled_radio_can_switch_to_a_local_track_after_playing() {
-        let fixture = TestLibrary::new();
-        let wave = wave_fixture();
-        let path = fixture.file("replacement.wav", &wave);
-        let track = crate::core::library::inspect_file(&path, &Default::default()).unwrap();
-        let local = Playable::from(&track);
-        let local_id = local.track_id;
-
-        let (mut engine, mut pull) = AudioEngine::for_stream_test();
-        let (radio, sent, hold_open, server) = stalled_radio(true, wave[..44 + 96_000].to_vec());
-        engine.open(radio, true, None, 1, None);
-        let timeout = Duration::from_secs(3);
-        sent.recv_timeout(timeout).unwrap();
-        let playback_deadline = Instant::now() + timeout;
-        loop {
-            if let Some(block) = pull() {
-                assert_eq!(block.track_id, 1);
-                if block.end_ms >= 500 {
-                    break;
-                }
-            } else {
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            assert!(Instant::now() < playback_deadline, "radio never played");
-        }
-
-        engine.open(local, true, None, 2, None);
-        let switch_deadline = Instant::now() + timeout;
-        while !pull().is_some_and(|block| block.track_id == local_id) {
-            assert!(Instant::now() < switch_deadline, "local track never played");
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        drop(hold_open);
-        server.join().unwrap();
-    }
-
-    #[test]
-    fn stalled_radio_can_shutdown_before_headers_or_audio() {
-        for send_headers in [false, true] {
-            let (mut engine, _) = AudioEngine::for_stream_test();
-            let (radio, sent, hold_open, server) = stalled_radio(send_headers, Vec::new());
-            engine.open(radio, true, None, 1, None);
-            let timeout = Duration::from_secs(3);
-            sent.recv_timeout(timeout).unwrap();
-
-            let start = Instant::now();
-            engine.shutdown();
-            assert!(start.elapsed() < timeout, "shutdown waited for the station");
-            drop(hold_open);
-            server.join().unwrap();
-        }
-    }
-
-    #[test]
     fn reconnect_seeks_range_vod_and_restarts_vod_without_range() {
         for seekable in [true, false] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1708,6 +1230,8 @@ mod tests {
             let playable = Playable {
                 track_id: 1,
                 source: TrackSource::HttpVod {
+                    backup: None,
+                    recovery: false,
                     url,
                     ext: "wav".into(),
                     headers: Vec::new(),
@@ -1725,7 +1249,7 @@ mod tests {
             };
             let (icy_tx, _) = bounded(1);
             let (mut decoder, position) =
-                reconnect_track(&playable, &format, 1500, icy_tx, None).unwrap();
+                reconnect_track(&playable, &format, 1500, icy_tx).unwrap();
             assert_eq!(decoder.capabilities().seekable, seekable);
             assert_eq!(position, if seekable { 1500 } else { 0 });
             let DecodeStep::Block(block) = decoder.next_block(2) else {

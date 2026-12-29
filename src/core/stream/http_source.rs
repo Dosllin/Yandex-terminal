@@ -1,126 +1,44 @@
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::Duration;
 use symphonia::core::io::MediaSource;
 
 const PAGE_SIZE: usize = 256 * 1024;
 const MAX_CACHED_PAGES: usize = 96;
-const OPEN_TIMEOUT: Duration = Duration::from_secs(8);
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
-const RETRY_DELAYS: [Duration; 3] = [
-    Duration::from_millis(750),
-    Duration::from_millis(1500),
-    Duration::from_secs(3),
-];
+pub const EXPIRED_URL: &str = "Срок действия ссылки на аудио истёк";
+pub const STREAM_NETWORK: &str =
+    "Сервер аудио не ответил. Проверь соединение или VPN и повтори запуск";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HttpAudioError {
-    Forbidden,
-    Gone,
-    Expired,
-    RateLimited,
-    Status(u16),
-    Network,
-    InvalidRange,
-    Timeout,
-    Cancelled,
+fn network_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, STREAM_NETWORK)
 }
 
-impl HttpAudioError {
-    pub fn from_io(error: &io::Error) -> Option<Self> {
-        error.get_ref()?.downcast_ref::<Self>().copied()
+fn read_error(err: io::Error) -> io::Error {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::TimedOut
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::UnexpectedEof
+            | io::ErrorKind::BrokenPipe
+    ) || matches!(
+        err.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()),
+        Some(ureq::Error::Timeout(_) | ureq::Error::Io(_))
+    ) {
+        network_error()
+    } else {
+        err
     }
-
-    pub fn needs_refresh(self) -> bool {
-        matches!(self, Self::Gone | Self::Expired)
-    }
-
-    pub fn rejects_url(self) -> bool {
-        self.needs_refresh() || matches!(self, Self::Forbidden | Self::InvalidRange)
-    }
-}
-
-impl std::fmt::Display for HttpAudioError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Forbidden => f.write_str("YouTube отклонил запрос аудио (403). Повтори запуск"),
-            Self::Gone | Self::Expired => f.write_str("Срок действия ссылки на аудио истёк"),
-            Self::RateLimited => f.write_str("YouTube ограничил частоту запросов. Попробуй позже"),
-            Self::Status(code) => {
-                write!(f, "Аудиосервер YouTube вернул HTTP {code}. Повтори запуск")
-            }
-            Self::Network => {
-                f.write_str("Не удалось связаться с аудиосервером YouTube. Проверь сеть")
-            }
-            Self::InvalidRange => {
-                f.write_str("Некорректный ответ HTTP Range (206 / Content-Range)")
-            }
-            Self::Timeout => f.write_str("Аудиосервер YouTube не ответил вовремя. Повтори запуск"),
-            Self::Cancelled => f.write_str("Запрос аудио отменён"),
-        }
-    }
-}
-
-impl std::error::Error for HttpAudioError {}
-
-impl From<HttpAudioError> for io::Error {
-    fn from(error: HttpAudioError) -> Self {
-        let kind = match error {
-            HttpAudioError::Forbidden | HttpAudioError::Gone | HttpAudioError::Expired => {
-                io::ErrorKind::PermissionDenied
-            }
-            HttpAudioError::InvalidRange => io::ErrorKind::InvalidData,
-            HttpAudioError::Timeout => io::ErrorKind::TimedOut,
-            HttpAudioError::Cancelled => io::ErrorKind::Interrupted,
-            _ => io::ErrorKind::Other,
-        };
-        Self::new(kind, error)
-    }
-}
-
-pub fn signed_expiry(url: &str) -> Option<SystemTime> {
-    let url = url::Url::parse(url).ok()?;
-    let timestamp = url
-        .query_pairs()
-        .find(|(key, _)| key == "expire")?
-        .1
-        .parse()
-        .ok()?;
-    UNIX_EPOCH.checked_add(Duration::from_secs(timestamp))
-}
-
-fn check_open(cancel: Option<&AtomicBool>, deadline: Instant) -> io::Result<Duration> {
-    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return Err(HttpAudioError::Cancelled.into());
-    }
-    deadline
-        .checked_duration_since(Instant::now())
-        .filter(|left| !left.is_zero())
-        .ok_or_else(|| HttpAudioError::Timeout.into())
-}
-
-fn body_error(error: io::Error) -> io::Error {
-    match error.kind() {
-        io::ErrorKind::UnexpectedEof => HttpAudioError::InvalidRange,
-        io::ErrorKind::TimedOut => HttpAudioError::Timeout,
-        _ => HttpAudioError::Network,
-    }
-    .into()
-}
-
-#[derive(Debug, Clone)]
-pub struct HttpOpenOptions {
-    pub cancel: Arc<AtomicBool>,
-    pub retry_initial_403: bool,
 }
 
 pub struct RangeMediaSource {
+    page_size: usize,
+    ahead: Option<(u64, crossbeam_channel::Receiver<Vec<u8>>)>,
     agent: ureq::Agent,
     url: String,
     headers: Vec<(String, String)>,
-    expiry: Option<SystemTime>,
     total_len: Option<u64>,
     sequential: Option<Mutex<ureq::BodyReader<'static>>>,
     pos: u64,
@@ -129,64 +47,67 @@ pub struct RangeMediaSource {
 }
 
 impl RangeMediaSource {
-    pub fn open(
+    #[cfg(test)]
+    pub fn open(url: String, headers: Vec<(String, String)>) -> io::Result<Self> {
+        Self::open_stream(url, headers, None, false)
+    }
+
+    pub fn open_stream(
         url: String,
         headers: Vec<(String, String)>,
-        options: Option<&HttpOpenOptions>,
+        backup: Option<String>,
+        recovery: bool,
     ) -> io::Result<Self> {
-        let cancel = options
-            .map(|options| Arc::clone(&options.cancel))
-            .unwrap_or_default();
-        let delays = if options.is_some_and(|options| options.retry_initial_403) {
-            RETRY_DELAYS.as_slice()
-        } else {
-            &[]
-        };
-        let worker_cancel = Arc::clone(&cancel);
-        let deadline = Instant::now() + OPEN_TIMEOUT;
-        let (tx, rx) = crossbeam_channel::bounded(1);
-        std::thread::Builder::new()
-            .name("youtube-audio-open".into())
-            .spawn(move || {
-                let _ = tx.send(Self::open_with_retry(
-                    url,
-                    headers,
-                    Some(&worker_cancel),
-                    deadline,
-                    delays,
-                ));
-            })
-            .map_err(|_| io::Error::from(HttpAudioError::Network))?;
-        loop {
-            let left = check_open(Some(&cancel), deadline)?;
-            match rx.recv_timeout(left.min(Duration::from_millis(50))) {
-                Ok(result) => return result,
-                Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
-                    return Err(HttpAudioError::Network.into());
-                }
+        Self::open_with_timeout(url, headers, backup, recovery, Duration::from_secs(6))
+    }
+
+    fn open_with_timeout(
+        url: String,
+        headers: Vec<(String, String)>,
+        backup: Option<String>,
+        recovery: bool,
+        wait: Duration,
+    ) -> io::Result<Self> {
+        let open = |url, ipv4, small| Self::probe(url, headers.clone(), ipv4, small, wait);
+        match open(url, recovery, recovery) {
+            Err(err)
+                if err.kind() == io::ErrorKind::TimedOut
+                    && backup.is_some()
+                    && headers.is_empty() =>
+            {
+                // Never forward caller headers or combine ranges from two servers.
+                open(backup.unwrap(), !recovery, true)
             }
+            other => other,
         }
     }
 
-    fn open_with_retry(
+    fn probe(
         url: String,
         headers: Vec<(String, String)>,
-        cancel: Option<&AtomicBool>,
-        deadline: Instant,
-        delays: &[Duration],
+        ipv4: bool,
+        small: bool,
+        wait: Duration,
     ) -> io::Result<Self> {
+        use ureq::config::IpFamily;
         let agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .middleware(crate::core::proxy::route)
-            .timeout_connect(Some(Duration::from_secs(10)))
-            .timeout_recv_response(Some(Duration::from_secs(15)))
-            .timeout_per_read(Some(Duration::from_secs(10)))
+            .ip_family(if ipv4 {
+                IpFamily::Ipv4Only
+            } else {
+                IpFamily::Any
+            })
+            .timeout_resolve(Some(wait))
+            .timeout_connect(Some(wait))
+            .timeout_recv_response(Some(wait))
+            .timeout_per_write(Some(wait))
+            // A 200 stream can play for minutes. Limit idle reads, not total play time.
+            .timeout_per_read(Some(wait))
             .build()
             .new_agent();
         let mut source = Self {
+            page_size: if small { 64 * 1024 } else { PAGE_SIZE },
+            ahead: None,
             agent,
-            expiry: signed_expiry(&url),
             url,
             headers,
             total_len: None,
@@ -195,30 +116,8 @@ impl RangeMediaSource {
             cache: HashMap::new(),
             lru: VecDeque::new(),
         };
-        let end = PAGE_SIZE as u64 - 1;
-        let mut delays = delays.iter();
-        let mut response = loop {
-            let time_left = check_open(cancel, deadline)?;
-            match source.request(0, end, Some(time_left.min(REQUEST_TIMEOUT))) {
-                Err(error)
-                    if HttpAudioError::from_io(&error) == Some(HttpAudioError::Forbidden) =>
-                {
-                    let Some(&delay) = delays.next() else {
-                        return Err(error);
-                    };
-                    if delay >= check_open(cancel, deadline)? {
-                        return Err(error);
-                    }
-                    let until = Instant::now() + delay;
-                    while let Some(left) = until.checked_duration_since(Instant::now()) {
-                        check_open(cancel, deadline)?;
-                        std::thread::sleep(left.min(Duration::from_millis(50)));
-                    }
-                }
-                result => break result?,
-            }
-        };
-        check_open(cancel, deadline)?;
+        let end = source.page_size as u64 - 1;
+        let mut response = source.request(0, end)?;
         if response.status().as_u16() == 200 {
             source.total_len = response
                 .headers()
@@ -227,28 +126,14 @@ impl RangeMediaSource {
                 .and_then(|value| value.parse().ok());
             source.sequential = Some(Mutex::new(response.into_body().into_reader()));
         } else {
-            let (total, data) = read_range(&mut response, 0, end, None, || {
-                check_open(cancel, deadline).map(drop)
-            })?;
+            let (total, data) = read_range(&mut response, 0, end, None)?;
             source.total_len = Some(total);
             source.insert_page(0, data);
         }
-        check_open(cancel, deadline)?;
         Ok(source)
     }
 
-    fn request(
-        &self,
-        start: u64,
-        end: u64,
-        timeout: Option<Duration>,
-    ) -> io::Result<ureq::http::Response<ureq::Body>> {
-        if self
-            .expiry
-            .is_some_and(|expiry| expiry <= SystemTime::now())
-        {
-            return Err(HttpAudioError::Expired.into());
-        }
+    fn request(&self, start: u64, end: u64) -> io::Result<ureq::http::Response<ureq::Body>> {
         let mut req = self
             .agent
             .get(&self.url)
@@ -259,29 +144,19 @@ impl RangeMediaSource {
                 req = req.header(key.as_str(), value.as_str());
             }
         }
-        let result = if let Some(timeout) = timeout {
-            req.config()
-                .timeout_resolve(Some(timeout))
-                .timeout_connect(Some(timeout))
-                .timeout_send_request(Some(timeout))
-                .timeout_recv_response(Some(timeout))
-                .timeout_per_read(Some(timeout))
-                .max_redirects(3)
-                .build()
-                .call()
-        } else {
-            req.call()
-        };
-        result.map_err(|error| {
-            let error = match error {
-                ureq::Error::StatusCode(403) => HttpAudioError::Forbidden,
-                ureq::Error::StatusCode(410) => HttpAudioError::Gone,
-                ureq::Error::StatusCode(429) => HttpAudioError::RateLimited,
-                ureq::Error::StatusCode(code) => HttpAudioError::Status(code),
-                ureq::Error::Timeout(_) => HttpAudioError::Timeout,
-                _ => HttpAudioError::Network,
-            };
-            error.into()
+        req.call().map_err(|error| match error {
+            ureq::Error::StatusCode(403 | 410) => {
+                io::Error::new(io::ErrorKind::PermissionDenied, EXPIRED_URL)
+            }
+            ureq::Error::Timeout(_)
+            | ureq::Error::HostNotFound
+            | ureq::Error::ConnectionFailed
+            | ureq::Error::Io(_)
+            | ureq::Error::StatusCode(408 | 500 | 502..=504) => network_error(),
+            ureq::Error::StatusCode(status) => {
+                io::Error::other(format!("Ошибка HTTP-потока: {status}"))
+            }
+            _ => io::Error::other("Ошибка соединения с сервером аудио"),
         })
     }
 
@@ -295,7 +170,56 @@ impl RangeMediaSource {
         self.lru.push_back(index);
     }
 
+    fn read_ahead(&mut self, index: u64) {
+        if !crate::studio::weak() || self.ahead.is_some() || self.cache.contains_key(&index) {
+            return;
+        }
+        let Some(total) = self.total_len else { return };
+        let start = index * self.page_size as u64;
+        if start >= total {
+            return;
+        }
+        let end = (start + self.page_size as u64 - 1).min(total - 1);
+        let reader = Self {
+            page_size: self.page_size,
+            agent: self.agent.clone(),
+            url: self.url.clone(),
+            headers: self.headers.clone(),
+            total_len: Some(total),
+            pos: 0,
+            cache: Default::default(),
+            lru: Default::default(),
+            sequential: None,
+            ahead: None,
+        };
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if std::thread::Builder::new()
+            .name("network-ahead".into())
+            .spawn(move || {
+                if let Ok(mut response) = reader.request(start, end)
+                    && let Ok((_, data)) = read_range(&mut response, start, end, Some(total))
+                {
+                    let _ = tx.send(data);
+                }
+            })
+            .is_ok()
+        {
+            self.ahead = Some((index, rx));
+        }
+    }
     fn fetch_page(&mut self, index: u64) -> io::Result<&[u8]> {
+        if let Some((id, rx)) = self.ahead.take() {
+            if id == index {
+                if let Ok(data) = rx.recv() {
+                    self.insert_page(id, data)
+                }
+            } else if let Ok(data) = rx.try_recv() {
+                self.insert_page(id, data)
+            } else if id == index + 1 {
+                self.ahead = Some((id, rx));
+            }
+        }
+        self.read_ahead(index + 1);
         if self.lru.back() == Some(&index) {
             return Ok(&self.cache[&index]);
         }
@@ -303,10 +227,10 @@ impl RangeMediaSource {
             self.lru.remove(position);
             self.lru.push_back(index);
         } else {
-            let start = index * PAGE_SIZE as u64;
-            let end = start.saturating_add(PAGE_SIZE as u64 - 1);
-            let mut response = self.request(start, end.min(self.total_len.unwrap() - 1), None)?;
-            let (_, data) = read_range(&mut response, start, end, self.total_len, || Ok(()))?;
+            let start = index * self.page_size as u64;
+            let end = start.saturating_add(self.page_size as u64 - 1);
+            let mut response = self.request(start, end.min(self.total_len.unwrap() - 1))?;
+            let (_, data) = read_range(&mut response, start, end, self.total_len)?;
             self.insert_page(index, data);
         }
         Ok(&self.cache[&index])
@@ -318,9 +242,13 @@ fn read_range(
     start: u64,
     requested_end: u64,
     expected_total: Option<u64>,
-    check: impl Fn() -> io::Result<()>,
 ) -> io::Result<(u64, Vec<u8>)> {
-    let invalid = || io::Error::from(HttpAudioError::InvalidRange);
+    let invalid = || {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Некорректный ответ HTTP Range (206 / Content-Range)",
+        )
+    };
     if response.status().as_u16() != 206 {
         return Err(invalid());
     }
@@ -343,16 +271,12 @@ fn read_range(
     }
     let length = end - start + 1;
     let mut bytes = Vec::with_capacity(length as usize);
-    let mut reader = response.body_mut().as_reader().take(length + 1);
-    let mut chunk = [0; 8192];
-    loop {
-        check()?;
-        let read = reader.read(&mut chunk).map_err(body_error)?;
-        if read == 0 {
-            break;
-        }
-        bytes.extend_from_slice(&chunk[..read]);
-    }
+    response
+        .body_mut()
+        .as_reader()
+        .take(length + 1)
+        .read_to_end(&mut bytes)
+        .map_err(read_error)?;
     if bytes.len() as u64 != length {
         return Err(invalid());
     }
@@ -364,18 +288,15 @@ impl Read for RangeMediaSource {
         if let Some(body) = &mut self.sequential {
             return body
                 .get_mut()
-                .map_err(|_| io::Error::from(HttpAudioError::Network))?
+                .map_err(|_| io::Error::other("HTTP-поток недоступен"))?
                 .read(buf)
-                .map_err(|error| match error.kind() {
-                    io::ErrorKind::TimedOut => HttpAudioError::Timeout.into(),
-                    _ => HttpAudioError::Network.into(),
-                });
+                .map_err(read_error);
         }
         if buf.is_empty() || self.total_len.is_some_and(|len| self.pos >= len) {
             return Ok(0);
         }
-        let offset = (self.pos % PAGE_SIZE as u64) as usize;
-        let page = self.fetch_page(self.pos / PAGE_SIZE as u64)?;
+        let offset = (self.pos % self.page_size as u64) as usize;
+        let page = self.fetch_page(self.pos / self.page_size as u64)?;
         let count = (page.len() - offset).min(buf.len());
         buf[..count].copy_from_slice(&page[offset..offset + count]);
         self.pos += count as u64;
@@ -518,189 +439,56 @@ pub(crate) mod tests {
         )
     }
 
-    fn try_open(
-        server: &Server,
-        timeout: Duration,
-        delays: &[Duration],
-    ) -> Result<RangeMediaSource, HttpAudioError> {
-        RangeMediaSource::open_with_retry(
-            server.url.clone(),
+    #[test]
+    fn stalled_audio_uses_a_different_server_and_smaller_ranges() {
+        let stalled = Server::start(|_| {
+            thread::sleep(Duration::from_millis(850));
+            response("200 OK", "", b"too late")
+        });
+        let data = [vec![11; 65536], vec![22; 65536], vec![33; 120]].concat();
+        let backup = Server::start(move |request| ranged_response(&data, request));
+        let mut src = RangeMediaSource::open_with_timeout(
+            stalled.url.clone(),
             vec![],
-            None,
-            Instant::now() + timeout,
-            delays,
-        )
-        .map_err(|error| HttpAudioError::from_io(&error).expect("typed HTTP error"))
-    }
-
-    #[test]
-    fn first_range_retries_temporary_forbidden_on_the_same_url() {
-        let attempts = std::sync::atomic::AtomicUsize::new(0);
-        let server = Server::start(move |request| {
-            assert_eq!(range(request), (0, PAGE_SIZE - 1));
-            if attempts.fetch_add(1, Ordering::Relaxed) < 2 {
-                return response("403 Forbidden", "", &[]);
-            }
-            ranged_response(b"actual first page", request)
-        });
-        let mut source = try_open(&server, Duration::from_secs(2), &[Duration::ZERO; 2]).unwrap();
-        let mut body = Vec::new();
-        source.read_to_end(&mut body).unwrap();
-        assert_eq!(body, b"actual first page");
-        assert_eq!(server.requests().len(), 3);
-    }
-
-    #[test]
-    fn fresh_youtube_url_opens_after_two_activation_403s() {
-        let hits = std::sync::atomic::AtomicUsize::new(0);
-        let audio = b"freshly activated";
-        let server = Server::start(move |request| {
-            assert!(request.contains("expire="));
-            if hits.fetch_add(1, Ordering::Relaxed) < 2 {
-                response("403 Forbidden", "", &[])
-            } else {
-                ranged_response(audio, request)
-            }
-        });
-        let expire = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_secs()
-            + 300;
-        let mut source = RangeMediaSource::open(
-            format!("{}?expire={expire}", server.url),
-            Vec::new(),
-            Some(&HttpOpenOptions {
-                cancel: Arc::new(AtomicBool::new(false)),
-                retry_initial_403: true,
-            }),
+            Some(backup.url.clone()),
+            false,
+            Duration::from_millis(350),
         )
         .unwrap();
-        let mut bytes = Vec::new();
-        source.read_to_end(&mut bytes).unwrap();
-        assert_eq!(bytes, audio);
-        assert_eq!(server.requests().len(), 3);
+        assert_eq!(stalled.requests().len(), 1);
+        assert_eq!(range(&backup.requests()[0]), (0, 65535));
+        src.seek(SeekFrom::Start(65534)).unwrap();
+        let mut samples = [0; 4];
+        src.read_exact(&mut samples).unwrap();
+        assert_eq!(samples, [11, 11, 22, 22]);
     }
 
     #[test]
-    fn accepts_the_full_range_once_and_rejects_a_one_byte_only_success() {
-        let ok = Server::start(|request| ranged_response(b"audio", request));
-        assert!(try_open(&ok, Duration::from_secs(2), &[Duration::ZERO]).is_ok());
-        assert_eq!(ok.requests().len(), 1);
-        let one_byte_only = Server::start(|request| {
-            if range(request).1 == 0 {
-                response(
-                    "206 Partial Content",
-                    "Content-Range: bytes 0-0/5\r\n",
-                    b"a",
-                )
-            } else {
-                response("403 Forbidden", "", &[])
-            }
-        });
-        let result = try_open(&one_byte_only, Duration::from_secs(2), &[Duration::ZERO]);
-        assert!(matches!(result, Err(HttpAudioError::Forbidden)));
-        assert_eq!(one_byte_only.requests().len(), 2);
-    }
-
-    #[test]
-    fn reports_statuses_instead_of_retrying_and_checks_expiry_before_the_request() {
-        for (status, error) in [
-            ("410 Gone", HttpAudioError::Gone),
-            ("429 Too Many Requests", HttpAudioError::RateLimited),
-            ("503 Service Unavailable", HttpAudioError::Status(503)),
-        ] {
-            let server = Server::start(move |_| response(status, "", &[]));
-            assert!(
-                matches!(try_open(&server, Duration::from_secs(2), &[Duration::ZERO]), Err(actual) if actual == error)
-            );
-            assert_eq!(server.requests().len(), 1);
-        }
-        let expired = Server::start(|_| panic!("expired URL went to network"));
-        let error = RangeMediaSource::open(format!("{}?expire=1", expired.url), vec![], None)
+    fn unavailable_stream_without_backup_requests_fresh_link() {
+        let stalled = Server::start(|_| response("504 Gateway Timeout", "", b""));
+        let error = RangeMediaSource::open(stalled.url.clone(), vec![])
             .err()
             .unwrap();
-        assert_eq!(
-            HttpAudioError::from_io(&error),
-            Some(HttpAudioError::Expired)
-        );
-
-        let dropped = Server::start(|_| Vec::new());
-        assert!(matches!(
-            try_open(&dropped, Duration::from_secs(2), &[]),
-            Err(HttpAudioError::Network)
-        ));
+        assert_eq!(error.to_string(), STREAM_NETWORK);
+        assert_eq!(stalled.requests().len(), 1);
     }
 
     #[test]
-    fn late_forbidden_is_not_retried() {
-        let server = Server::start(|request| {
-            if range(request).0 == 0 {
-                response(
-                    "206 Partial Content",
-                    &format!(
-                        "Content-Range: bytes 0-{}/{}\r\n",
-                        PAGE_SIZE - 1,
-                        PAGE_SIZE * 2
-                    ),
-                    &vec![0; PAGE_SIZE],
-                )
-            } else {
-                response("403 Forbidden", "", &[])
-            }
+    fn truncated_audio_is_a_network_failure_not_end_of_track() {
+        let broken = Server::start(|_| {
+            b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-19/20\r\nContent-Length: 20\r\nConnection: close\r\n\r\nabc".to_vec()
         });
-        let mut source = try_open(&server, Duration::from_secs(2), &[Duration::ZERO]).unwrap();
-        source.seek(SeekFrom::Start(PAGE_SIZE as u64)).unwrap();
-        let error = source.read(&mut [0]).unwrap_err();
-        assert_eq!(
-            HttpAudioError::from_io(&error),
-            Some(HttpAudioError::Forbidden)
-        );
-        assert_eq!(server.requests().len(), 2);
-    }
-
-    #[test]
-    fn bounds_the_open_and_cancels_during_the_first_request() {
-        let slow = Server::start(|_| {
-            std::thread::sleep(Duration::from_millis(250));
-            response("200 OK", "", b"audio")
-        });
-        assert!(matches!(
-            try_open(&slow, Duration::from_millis(50), &[]),
-            Err(HttpAudioError::Timeout)
-        ));
-
-        let (seen, waiting) = crossbeam_channel::bounded(1);
-        let (release, stalled) = crossbeam_channel::bounded(1);
-        let server = Server::start(move |_| {
-            let _ = seen.send(());
-            let _ = stalled.recv_timeout(Duration::from_secs(3));
-            response("403 Forbidden", "", &[])
-        });
-        let options = HttpOpenOptions {
-            cancel: Arc::new(AtomicBool::new(false)),
-            retry_initial_403: true,
-        };
-        let flag = Arc::clone(&options.cancel);
-        let url = server.url.clone();
-        let worker = thread::spawn(move || {
-            RangeMediaSource::open(url, vec![], Some(&options))
-                .err()
-                .and_then(|error| HttpAudioError::from_io(&error))
-        });
-        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
-        flag.store(true, Ordering::Release);
-        let result = worker.join().unwrap();
-        release.send(()).unwrap();
-        assert_eq!(result, Some(HttpAudioError::Cancelled));
-        assert_eq!(server.requests().len(), 1);
+        let error = RangeMediaSource::open(broken.url.clone(), vec![])
+            .err()
+            .unwrap();
+        assert_eq!(error.to_string(), STREAM_NETWORK);
     }
 
     #[test]
     fn verifies_ranges_on_probe_and_every_fetch() {
         let data = [vec![11; PAGE_SIZE], vec![22; PAGE_SIZE], vec![33; 15]].concat();
         let server = Server::start(move |request| ranged_response(&data, request));
-        let mut source = RangeMediaSource::open(server.url.clone(), Vec::new(), None).unwrap();
+        let mut source = RangeMediaSource::open(server.url.clone(), Vec::new()).unwrap();
         source.seek(SeekFrom::Start(PAGE_SIZE as u64 - 2)).unwrap();
         let mut bytes = [0; 4];
         source.read_exact(&mut bytes).unwrap();
@@ -732,7 +520,7 @@ pub(crate) mod tests {
                 )
             });
             assert!(
-                matches!(RangeMediaSource::open(invalid.url.clone(), vec![], None), Err(error) if error.kind() == io::ErrorKind::InvalidData)
+                matches!(RangeMediaSource::open(invalid.url.clone(), vec![]), Err(error) if error.kind() == io::ErrorKind::InvalidData)
             );
         }
 
@@ -753,7 +541,7 @@ pub(crate) mod tests {
                 &vec![0; PAGE_SIZE],
             )
         });
-        let mut source = RangeMediaSource::open(later.url.clone(), vec![], None).unwrap();
+        let mut source = RangeMediaSource::open(later.url.clone(), vec![]).unwrap();
         source.seek(SeekFrom::Start(PAGE_SIZE as u64)).unwrap();
         assert_eq!(
             source.read(&mut bytes).unwrap_err().kind(),
@@ -773,7 +561,7 @@ pub(crate) mod tests {
                 &vec![0; PAGE_SIZE],
             )
         });
-        let mut source = RangeMediaSource::open(bad_total.url.clone(), vec![], None).unwrap();
+        let mut source = RangeMediaSource::open(bad_total.url.clone(), vec![]).unwrap();
         source.seek(SeekFrom::Start(PAGE_SIZE as u64)).unwrap();
         assert_eq!(
             source.read(&mut bytes).unwrap_err().kind(),
@@ -786,7 +574,7 @@ pub(crate) mod tests {
         let data = [vec![5; PAGE_SIZE], vec![6; PAGE_SIZE], vec![7; 21]].concat();
         let expected = data.clone();
         let server = Server::start(move |_| response("200 OK", "", &data));
-        let mut source = RangeMediaSource::open(server.url.clone(), Vec::new(), None).unwrap();
+        let mut source = RangeMediaSource::open(server.url.clone(), Vec::new()).unwrap();
         assert!(!source.is_seekable());
         assert_eq!(
             source.seek(SeekFrom::Start(0)).unwrap_err().kind(),
@@ -809,7 +597,7 @@ pub(crate) mod tests {
                 &vec![(start / PAGE_SIZE) as u8; PAGE_SIZE],
             )
         });
-        let mut source = RangeMediaSource::open(server.url.clone(), vec![], None).unwrap();
+        let mut source = RangeMediaSource::open(server.url.clone(), vec![]).unwrap();
         fn read_page(source: &mut RangeMediaSource, page: usize) {
             source
                 .seek(SeekFrom::Start((page * PAGE_SIZE) as u64))
@@ -854,6 +642,8 @@ pub(crate) mod tests {
             artist: String::new(),
             duration_ms: None,
             source: TrackSource::HttpVod {
+                backup: None,
+                recovery: false,
                 url: server.url.clone(),
                 ext: "m4a".into(),
                 headers: Vec::new(),
@@ -864,7 +654,7 @@ pub(crate) mod tests {
             .err()
             .unwrap();
         assert!(
-            error.to_string().contains("M4A") && error.to_string().contains("HTTP Range"),
+            error.contains("M4A") && error.contains("HTTP Range"),
             "{error}"
         );
         assert_eq!(server.requests().len(), 1);

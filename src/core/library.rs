@@ -1,7 +1,5 @@
-pub mod imported;
 pub mod index;
 pub mod playlists;
-pub mod watch;
 
 use crate::config::atomic_write;
 use crate::core::types::{SortDir, SortField, TrackId, TrackMeta, TrackSource};
@@ -18,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const CACHE_VERSION: u32 = 3;
+const CACHE_VERSION: u32 = 2;
 
 const SUPPORTED_EXTS: &[&str] = &[
     "flac", "wav", "mp3", "ogg", "oga", "opus", "m4a", "aac", "alac", "webm", "mka",
@@ -95,11 +93,7 @@ fn classify_entry(entry: DirEntry) -> std::io::Result<LibraryEntry> {
     Ok(if kind.is_symlink() {
         LibraryEntry::Skip
     } else if kind.is_dir() {
-        if crate::core::ytm::secrets::PrivateDir::is_temporary_directory(&path) {
-            LibraryEntry::Skip
-        } else {
-            LibraryEntry::Directory(path)
-        }
+        LibraryEntry::Directory(path)
     } else if kind.is_file() && is_supported_audio(&path) {
         LibraryEntry::Audio(path)
     } else if kind.is_file() && playlists::is_playlist(&path) {
@@ -109,7 +103,7 @@ fn classify_entry(entry: DirEntry) -> std::io::Result<LibraryEntry> {
     })
 }
 
-pub(crate) fn is_link(metadata: &Metadata) -> bool {
+fn is_link(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -173,7 +167,7 @@ fn probe_audio(dir: &Path, mut budget: usize, cancelled: impl Fn() -> bool) -> A
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::core::AtomicU64;
+    use std::sync::atomic::AtomicU64;
 
     pub(crate) struct TestLibrary(pub PathBuf);
 
@@ -383,7 +377,7 @@ fn load_cache(path: &Path) -> LibraryCache {
     let Ok(cache) = serde_json::from_slice::<LibraryCacheFile>(&bytes) else {
         return LibraryCache::default();
     };
-    if !(1..=CACHE_VERSION).contains(&cache.version) {
+    if !matches!(cache.version, 1 | CACHE_VERSION) {
         return LibraryCache::default();
     }
     LibraryCache {
@@ -565,7 +559,6 @@ fn inspect_cached(
     let mut title = String::new();
     let mut artist = String::new();
     let mut album = String::new();
-    let mut year = None;
     let mut album_artist = None;
     let mut track_number = None;
     let mut disc_number = None;
@@ -596,7 +589,6 @@ fn inspect_cached(
             if let Some(al) = tag.album() {
                 album = sanitize_text(&al);
             }
-            year = tag.date().map(|date| date.year);
             album_artist = tag
                 .get_string(ItemKey::AlbumArtist)
                 .map(sanitize_text)
@@ -657,7 +649,6 @@ fn inspect_cached(
         title,
         artist,
         album,
-        year,
         album_artist,
         track_number,
         disc_number,

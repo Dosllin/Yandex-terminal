@@ -1,326 +1,144 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="music-cli — Hi-Res Terminal Audio Player in Rust" width="100%" />
+  <img src="docs/echo.svg" width="100%" alt="ECHO — Yandex Music, local files and radio in Windows Terminal">
 </p>
 
 <p align="center">
-  <a href="https://github.com/noobsera13-hash/music-cli/releases/latest">
-    <img src="https://img.shields.io/github/v/release/noobsera13-hash/music-cli?style=for-the-badge&logo=github&color=3FE0A8&labelColor=0D1117" alt="Latest Release" />
-  </a>
-  <a href="https://github.com/noobsera13-hash/music-cli/actions/workflows/build.yml">
-    <img src="https://img.shields.io/github/actions/workflow/status/noobsera13-hash/music-cli/build.yml?branch=main&style=for-the-badge&logo=githubactions&logoColor=white&label=CI&labelColor=0D1117" alt="CI Status" />
-  </a>
-  <a href="https://github.com/noobsera13-hash/music-cli/releases">
-    <img src="https://img.shields.io/github/downloads/noobsera13-hash/music-cli/total?style=for-the-badge&logo=icloud&logoColor=5CE1E6&color=5CE1E6&labelColor=0D1117" alt="Downloads" />
-  </a>
-  <a href="https://github.com/noobsera13-hash/music-cli/stargazers">
-    <img src="https://img.shields.io/github/stars/noobsera13-hash/music-cli?style=for-the-badge&logo=starship&logoColor=FFBD2E&color=FFBD2E&labelColor=0D1117" alt="Stars" />
-  </a>
-  <a href="LICENSE">
-    <img src="https://img.shields.io/github/license/noobsera13-hash/music-cli?style=for-the-badge&color=7B8CFF&labelColor=0D1117" alt="License MIT" />
-  </a>
+  <a href="https://github.com/Dosllin/Yandex-terminal/releases/download/v4.0.0/ECHO-4.0.0-Setup.exe"><img src="docs/setup.svg" height="46" alt="Windows x64 · Setup.exe"></a>&nbsp;
+  <a href="https://github.com/Dosllin/Yandex-terminal/releases/download/v4.0.0/ECHO-4.0.0-Windows-x64.zip"><img src="docs/portable.svg" height="46" alt="Portable.zip"></a>
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Rust-2024-DEA584?style=flat-square&logo=rust&logoColor=white&labelColor=121A24" alt="Rust" />
-  <img src="https://img.shields.io/badge/Windows-x64%20%7C%20x86-0078D6?style=flat-square&logo=windows&logoColor=white&labelColor=121A24" alt="Windows" />
-  <img src="https://img.shields.io/badge/Linux-x86__64%20%7C%20Arch-FCC624?style=flat-square&logo=linux&logoColor=black&labelColor=121A24" alt="Linux" />
-  <img src="https://img.shields.io/badge/macOS-Apple%20Silicon%20%7C%20Intel-999999?style=flat-square&logo=apple&logoColor=white&labelColor=121A24" alt="macOS" />
-  <img src="https://img.shields.io/badge/Android-8.0%2B%20APK-3DDC84?style=flat-square&logo=android&logoColor=white&labelColor=121A24" alt="Android" />
-  <img src="https://img.shields.io/badge/Termux-CLI-000000?style=flat-square&logo=gnubash&logoColor=white&labelColor=121A24" alt="Termux" />
+  <b>Русский</b> · <a href="README.en.md">English</a>　 /　 <a href="#start">Старт</a> · <a href="#keys">Клавиши</a> · <a href="#studio">Звук и вид</a> · <a href="#remote">Пульт</a> · <a href="#help">Помощь</a> · <a href="#credits">Авторы</a>
 </p>
 
-<p align="center">
-  <b>Быстрый портативный Hi-Res аудиоплеер для терминала на Rust</b> (<code>ratatui</code>, <code>symphonia</code>, <code>cpal</code>, <code>rustfft</code>)<br/>
-  Локальный lossless, YouTube Music, Яндекс Музыка, SoundCloud, Spotify Premium, VK Музыка, интернет-радио, караоке, 5-полосный EQ, кассета/осциллограф и нативное приложение для Android.
-</p>
+# ECHO 4.0
 
-<p align="center">
-  <a href="#официальные-сборки"><b>Скачать</b></a> ·
-  <a href="#возможности"><b>Возможности</b></a> ·
-  <a href="#установка"><b>Установка</b></a> ·
-  <a href="#android"><b>Android</b></a> ·
-  <a href="#основные-клавиши"><b>Клавиши</b></a> ·
-  <a href="docs/APPEARANCE.md"><b>Настройка вида</b></a> ·
-  <a href="docs/SECURITY.md"><b>Безопасность</b></a>
-</p>
+**Яндекс Музыка, локальная коллекция и радио в Windows Terminal.** Запусти «Мою волну» по любимой песне, добавь в очередь трек с диска и сверни плеер в трей. Выбирать следующую песню можно с телефона, а звук останется на компьютере.
 
----
+ECHO — независимый проект на Rust. За основу взят [music-cli](https://github.com/noobsera13-hash/music-cli), а боковое меню, каталог и экран с текстом вдохновлены [navo](https://github.com/DIY0R/navo). Проект не связан с Яндексом и не заменяет подписку.
 
-<p align="center">
-  <img src="assets/demo.gif" alt="music-cli demo" width="820" />
-  <br/>
-  <sub><a href="docs/APPEARANCE.md">Как настроить шрифт, цвета и HD-обложки как на видео →</a></sub>
-</p>
+<a id="start"></a>
+## Первый запуск
 
-<p align="center">
-  <img src="assets/platforms-card.svg" alt="Экосистема music-cli: 5 источников, ядро Rust, 5 платформ" width="100%" />
-</p>
-
----
-
-## Возможности
-
-<table>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🎧 Hi-Res звук из коробки</h3>
-      Один бинарник без внешних кодеков: <b>FLAC, WAV, ALAC, MP3, OGG, Opus, AAC/M4A</b>, sinc-ресемплинг (<code>rubato</code>).<br/>
-      • <b>Windows:</b> WASAPI Shared + событийный <b>WASAPI Exclusive</b> с выбором ЦАП (<code>O</code>)<br/>
-      • <b>Linux:</b> ALSA / PipeWire / PulseAudio (F32/F64/I32/I16/U16)<br/>
-      • <b>macOS:</b> нативный CoreAudio и автовосстановление при отключении ЦАП
-    </td>
-    <td width="50%" valign="top">
-      <h3>🎨 Обложки, кассета, FFT и Zen-караоке</h3>
-      • Режимы обложек: <code>ASCII</code>, <code>Pixel</code> (<code>▀</code>) и <code>HD</code> (Kitty / Sixel / iTerm2)<br/>
-      • Анимации: <code>диск</code>, <code>3d ось</code>, <code>статика</code>, <code>кассета</code> (<code>V</code>), сборка частицами<br/>
-      • Визуализаторы (<code>E</code>): столбики, вокруг обложки, <b>осциллограф</b>, <b>векторскоп</b>, <b>кольцо</b><br/>
-      • <b>Караоке</b> с подсветкой (<code>.lrc</code>, теги, <code>lrclib.net</code>, прикрепление <code>T</code>) и передача обложек в <b>Windows SMTC</b> и <b>Linux MPRIS</b>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🌐 7 источников музыки</h3>
-      • <b>[1] Локальная библиотека:</b> все треки (<code>F1</code>), папки-плейлисты (<code>F4</code>), авто-отслеживание изменений<br/>
-      • <b>[2] YouTube Music:</b> каталог, «Моя волна», cookies/OAuth, предзагрузка, скачивание с тегами (<code>D</code>/<code>Shift+D</code>)<br/>
-      • <b>[3] Интернет-радио:</b> 21+ станция (Radio Paradise FLAC, SomaFM, Nightride FM) + <code>radio-browser.info</code><br/>
-      • <b>[4] Яндекс Музыка:</b> поиск, «Моя волна» с автопополнением, фильтр лайков (музыка/подкасты), плейлисты (<code>L</code>, <code>B</code>)<br/>
-      • <b>[5] SoundCloud:</b> поиск, лента Discover (<code>F4</code>/<code>F6</code>), лайки, плейлисты и управляемый кэш (<code>L</code>)<br/>
-      • <b>[6] Spotify Premium:</b> Ogg Vorbis 320 kbps через <code>librespot</code>, любимые, плейлисты, альбомы, поиск (<code>L</code>)<br/>
-      • <b>[7] VK Музыка:</b> моя музыка, плейлисты, рекомендации, поиск, добавление (<code>L</code>, <code>B</code>)
-    </td>
-    <td width="50%" valign="top">
-      <h3>🎛️ DSP, импорт, фон и Discord</h3>
-      • <b>5-полосный EQ</b>, <b>скорость</b> (<code>&lt;</code>/<code>&gt;</code>/<code>0</code>), <b>нормализация громкости</b> и <b>плавный переход</b> (авто-байпас в Exclusive)<br/>
-      • <b>Фоновое управление:</b> Windows SMTC с обложкой + хоткеи + трей (<code>F8</code>), Linux MPRIS2 (<code>mpris:artUrl</code>)<br/>
-      • <b>Импорт плейлистов (<code>F7</code>):</b> ссылки <b>Spotify, Deezer, Apple Music</b>, <code>.m3u/.m3u8</code>, <code>.csv</code>, <code>.txt</code>, <code>.json</code> + фильтры, копирование пропусков и пакетная загрузка (<code>D</code>)<br/>
-      • <b>Единый прокси</b> (<code>HTTP_PROXY</code> / <code>O</code>), диагностика терминала с копированием и <b>Discord RPC</b>
-    </td>
-  </tr>
-</table>
-
----
-
-## Официальные сборки
+1. **[Скачай установщик для Windows x64](https://github.com/Dosllin/Yandex-terminal/releases/download/v4.0.0/ECHO-4.0.0-Setup.exe)** и выбери папку. В мастере можно добавить профиль Windows Terminal и ярлык на рабочий стол. Для [Portable](https://github.com/Dosllin/Yandex-terminal/releases/download/v4.0.0/ECHO-4.0.0-Windows-x64.zip) распакуй **весь** архив и открой `ECHO.exe` рядом с папкой `runtime`. Отдельно ставить Python и Rust не нужно.
+2. **Выбери источник.** <kbd>1</kbd> открывает файлы, <kbd>2</kbd> — Яндекс Музыку, <kbd>3</kbd> — радио. Для локальных файлов аккаунт не нужен.
+3. **Войди через Яндекс.** Нажми <kbd>2</kbd> → <kbd>F6</kbd>, отсканируй QR или открой показанный адрес. Свой одноразовый код вводи только на странице Яндекса. Затем нажми <kbd>F4</kbd> для любимых песен или <kbd>F7</kbd> для «Моей волны».
 
 > [!TIP]
-> Все официальные бинарники собираются автоматически в GitHub Actions и публикуются с контрольными суммами `SHA256SUMS` на странице [GitHub Releases](https://github.com/noobsera13-hash/music-cli/releases/latest).
+> **Забыл клавишу?** Нажми **Ctrl+K**, набери «таймер», «тема» или «пульт» и нажми Enter. Если сочетание перехватывает терминал, открой **6 → Команды**. Для широкого каталога удобно окно от 120 × 32 символов.
 
-| Платформа | Способ установки | Файл в релизе |
-|---|---|---|
-| **Windows x64** | [PowerShell-установщик](#windows-powershell) | `music.exe` |
-| **Windows x86 (32 бита)** | [Тот же установщик PowerShell](#windows-powershell) | `music-windows-x86.exe` |
-| **Arch Linux / Manjaro / EndeavourOS** | [Готовый пакет `pacman -U`](#arch-linux-manjaro-и-endeavouros-x86_64) | `music-cli-<версия>-1-x86_64.pkg.tar.zst` |
-| **Debian / Ubuntu (`.deb`)** | `sudo apt install ./music-cli_*_amd64.deb` | `music-cli_<версия>_amd64.deb` |
-| **Fedora / другие Linux x64** | [Скрипт `install.sh`](#ubuntu-debian-fedora-и-другие-linux-x86_64) | `music-linux-x86_64` |
-| **Linux ARM64 и др.** | [Сборка из исходников](#сборка-из-исходников) | Исходники |
-| **macOS (Apple Silicon & Intel)** | [Скрипт `install.sh`](#macos-apple-silicon-и-intel) | `music-macos-arm64`, `music-macos-x86_64` |
-| **Android 8.0+** | [Нативное приложение (Compose + Media3)](#android) | `music-cli-android.apk` |
-| **Termux (Android CLI)** | [Сборка в Termux](docs/TERMUX.md) | `scripts/build-termux.sh` |
+<a id="keys"></a>
+## От поиска до очереди
 
-<p align="center">
-  <a href="https://github.com/noobsera13-hash/music-cli/releases/latest">
-    <img src="https://img.shields.io/badge/Скачать_последний_релиз-GitHub_Releases-3FE0A8?style=for-the-badge&logo=github&logoColor=0D1117&labelColor=102924" alt="Скачать последний релиз" />
-  </a>
-  <a href="docs/SECURITY.md">
-    <img src="https://img.shields.io/badge/SHA--256_и_Безопасность-docs%2FSECURITY.md-5CE1E6?style=for-the-badge&logo=shield&logoColor=0D1117&labelColor=132232" alt="Безопасность и SHA-256" />
-  </a>
-</p>
+| Что хочется сделать | Как это сделать |
+|:---|:---|
+| Открыть главную, чарт, плейлисты или лайки | В Яндексе нажми **F1**, **F2**, **F3** или **F4**. В «Моей музыке» поиск отдаёт приоритет любимым трекам. |
+| Найти исполнителя | **/** → `@Кино` → **Enter**. Без `@` ищутся также треки, альбомы и плейлисты. Для общего поиска по диску и Яндексу нажми **Ё**. |
+| Перейти к артисту | **A** откроет исполнителя выделенной песни, **Shift+A** — звучащей. |
+| Настроить волну | **W** → выбери фильтры → **Enter** → **F7**. Для волны по выделенному треку нажми **M** или **F8**. |
+| Оценить песню | **L** или **D** ставит лайк или дизлайк текущему треку, в том числе на паузе. Повтор снимает оценку. **F5** открывает действия с выбранной песней или плейлистом. |
+| Изменить порядок | **F9** ставит трек следующим, **F10** добавляет в конец. Нажми **T** и **Tab**, затем перетащи строку мышью или используй **Shift+↑/↓**. **Del** убирает трек. |
+| Управлять звуком | **Пробел** — пауза, **N / P** — следующий / предыдущий, **+ / −** — громкость. В списке **↑ ↓** выбирают песню, на экране обложки **F** меняют громкость. |
+| Вернуться или выйти | **Esc** или **Alt+←** возвращает назад. **Q** сохраняет очередь и позицию. При следующем запуске трек ждёт на паузе. |
 
----
+<a id="studio"></a>
+## Настрой под себя
 
-## Установка
+| Раздел | Что внутри |
+|:---|:---|
+| **U · Студия** | 10 полос эквалайзера от 31 Гц до 16 кГц. В эквалайзере **0** сбрасывает значения, **1** усиливает бас, **2** выбирает рок, **3** — электронику. Плавный переход между треками можно выключить или поставить на 3, 4, 5 секунд. |
+| **6 · Воспроизведение** | Выбор качества, нормализация, пауза при отключении устройства и умная очередь. Для продолжения по последнему треку, трём песням или «Моей волне» отключи повтор через **R**. |
+| **6 → Оформление и панели** | Пять палитр, акцент из обложки или свой HEX-цвет, перестановка панелей и настройка шкалы трека. **S** сохраняет тему, **Esc** отменяет правки. **4** переключает «Неон» и классику. |
+| **F · Обложка** | **G** меняет ASCII, Pixel и HD. Если терминал не выводит HD, ECHO покажет Pixel. Закрой очередь и нажимай **Tab**, чтобы пройти виды с текстом, караоке и центральной обложкой. |
+| **X · Визуализации** | 31 сцена. **G** — туннель, **B** — орбиты, **O** — осциллограф, **V** — винил, **0** — эффекты в духе MilkDrop. **F** открывает караоке, **K** накладывает строки на сцену. Без таймкодов листай текст через **PgUp / PgDn**. |
+| **7 / 8** | Поиск в истории и таймер сна. Можно остановиться через заданное время, через несколько песен или в конце очереди. В последнюю минуту таймера громкость плавно снижается. Статистика за месяц лежит в **U → Моя статистика**. |
 
-### Windows (PowerShell)
+<details>
+<summary><b>Качество, FLAC и работа при слабой сети</b></summary>
+
+В режиме «Авто» ECHO пробует доступный для аккаунта FLAC и при необходимости переходит на MP3. Поддерживается прямой поток raw FLAC. Зашифрованные варианты и FLAC в MP4 пропускаются. Выбор качества применяется со следующего открытия трека.
+
+Для полных треков нужен соответствующий доступ в Яндекс Музыке. Он зависит от подписки и региона. Скачивания песен для офлайн-прослушивания нет. **U → Слабая сеть** включает предварительную буферизацию и кэш каталога. Нормализация громкости в меню **6** по умолчанию выключена.
+
+</details>
+
+<details>
+<summary><b>Мини-плеер, трей, Windows и Discord</b></summary>
+
+- **Shift+M** открывает мини-плеер поверх окон. Колесо меняет громкость, щелчок по шкале перематывает.
+- **0** в основном окне скрывает ECHO в трей. Вернуть окно можно щелчком по значку или **Ctrl+Alt+0**. Лучше запускать плеер в отдельном окне Terminal, иначе скроются соседние вкладки.
+- **I** показывает состояние медиаклавиш Windows. Запасные сочетания **Ctrl+Alt+Page Down / Page Up** переключают треки в фоне.
+- Для игр включи игровой режим и экономию в простое в **6**. Там же настраиваются уведомления.
+- **Discord Rich Presence** по умолчанию выключен. Создай приложение в [Discord Developer Portal](https://discord.com/developers/applications), скопируй **Application ID** в **U → Application ID** и включи интеграцию. В Discord будут видны трек и исполнитель, включая локальные песни. Токен бота и Client Secret вводить не нужно.
+
+</details>
+
+<a id="remote"></a>
+## Телефон как пульт
+
+<img src="docs/remote.png" width="340" align="right" alt="Пульт ECHO на телефоне. Экран плеера и медиатека с демонстрационным треком">
+
+1. Подключи ПК и телефон к одной домашней сети.
+2. Нажми **9** на компьютере. Если выбран виртуальный адаптер, клавишей **N** переключись на адрес домашней сети.
+3. Отсканируй QR камерой телефона. Сверь адрес устройства в запросе на ПК и подтверди **Enter** в течение двух минут.
+4. На телефоне доступны медиатека, поиск, очередь и управление плеером. Для отключения нажми **9 → D** на ПК.
+
+**QR пульта и QR входа — разные.** Пульт использует локальные HTTP и WebSocket без шифрования. Подключайся только в доверенной сети. Не публикуй QR и не открывай порт в интернет.
+
+<br clear="both">
+
+<a id="help"></a>
+## Если что-то пошло не так
+
+| Симптом | Что проверить |
+|:---|:---|
+| Пустая локальная библиотека | По умолчанию ECHO ищет в `%USERPROFILE%\Downloads\music`, затем в `Downloads`. Выбери другую папку через **1 → C**. |
+| Пропали лайки | Открой **2 → F4** и сравни последние цифры ID в **O** с нужным профилем. Для смены аккаунта нажми **F6**. |
+| Каталог загружается, треки уходят в timeout | Открой **6 → Диагностика сети**. При раздельной маршрутизации VPN проверь имя и полный путь к `ECHO.exe`. Каталог и аудио могут идти разными маршрутами. |
+| QR открывается, но телефон не подключается | Проверь адрес через **9 → N**, доступ в частной сети Windows и изоляцию клиентов на роутере. После смены адреса сканируй новый QR. |
+
+<details>
+<summary><b>Обновление, проверка SHA-256 и удаление</b></summary>
+
+В **6 → Обновления** доступны ручная проверка, автопроверка и загрузка. ECHO сверяет ID репозитория и контрольную сумму установщика. Мастер запускается после подтверждения. Для перехода с прежней локальной сборки 4.0.0 R4 установи публичный выпуск вручную один раз.
+
+Для ручной проверки выполни в папке загрузки и сравни результат с [SHA256SUMS.txt](https://github.com/Dosllin/Yandex-terminal/releases/download/v4.0.0/SHA256SUMS.txt).
 
 ```powershell
-irm https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.ps1 | iex
+Get-FileHash .\ECHO-4.0.0-Setup.exe -Algorithm SHA256
 ```
 
-Установщик сам выбирает `music.exe` (x64) или `music-windows-x86.exe` (x86), проверяет `SHA256SUMS` и добавляет команду в `PATH`. Для запуска может понадобиться Visual C++ Redistributable той же разрядности.
+Закрой ECHO через **Q**. Открой **Пуск → ECHO → Удалить ECHO** или запусти `Uninstall.exe`. Для предыдущих сборок 3.1 и 4.0 есть [отдельный деинсталлятор](https://github.com/Dosllin/Yandex-terminal/releases/download/v4.0.0/ECHO-4.0.0-Uninstall.zip). Музыка, история, вход и настройки сохраняются. Очистка кэша опциональна. Чтобы удалить сохранённый вход, до удаления плеера нажми **O → Выйти**.
+
+</details>
 
 <details>
-<summary>Установка через CMD или с другим именем команды (<code>music-cli</code>)</summary>
+<summary><b>Сборка из исходников и тесты</b></summary>
 
-**CMD (Командная строка):**
-```cmd
-powershell -NoProfile -ExecutionPolicy Bypass -Command "irm https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.ps1 | iex"
-```
+Понадобятся Windows x64, Rust stable с поддержкой edition 2024, MSVC Build Tools с Windows SDK и Python 3.12. Из корня репозитория выполни в PowerShell
 
-**Если команда `music` уже занята:**
 ```powershell
-irm https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.ps1 -OutFile install.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -CommandName music-cli
+py -3.12 -m venv .venv
+$env:YM_PYTHON = (Resolve-Path .venv\Scripts\python.exe).Path
+& $env:YM_PYTHON -m pip install -r requirements.txt
+& $env:YM_PYTHON tests/test_yandex.py
+cargo test --locked
+cargo run --release --locked --bin echo
 ```
+
+Rust отвечает за вывод звука, терминал и интеграцию с Windows. Адаптер Яндекс Музыки находится в [bridge.py](src/core/ytm/bridge.py) и встраивается при компиляции. После его изменения пересобери плеер. [Инструкция для сборки установщика](docs/build.md).
 
 </details>
 
-### Ubuntu, Debian, Fedora и другие Linux (x86_64)
+<a id="credits"></a>
+## Откуда вырос ECHO
 
-```sh
-curl -fsSL https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.sh | sh
-```
+| Проект | Вклад |
+|:---|:---|
+| [noobsera13-hash/music-cli](https://github.com/noobsera13-hash/music-cli) · [MIT](licenses/music-cli-MIT.txt) | База форка. Работа началась с версии [0.3.0](https://github.com/noobsera13-hash/music-cli/commit/f0e58d43fcd3d0ff1d747a97ac81a6a2ca8066c5). Аудиодвижок, терминальный интерфейс, локальная библиотека, обложки и радио. |
+| [DIY0R/navo](https://github.com/DIY0R/navo) · [MIT](licenses/navo-MIT.txt) | Идеи боковой навигации, широкого каталога и экрана с текстом. В ECHO эти элементы реализованы поверх движка music-cli. |
+| [MarshalX/yandex-music-api](https://github.com/MarshalX/yandex-music-api) · LGPL-3.0 | Неофициальный Python-клиент для работы с Яндекс Музыкой. Версия 3.2.2 входит в Windows-сборку с исходным кодом. |
 
-Скачивает готовый `music-linux-x86_64` и сверяет SHA-256 по `SHA256SUMS`. Нужны совместимая glibc и ALSA (`libasound2` / `libasound2t64` в Debian/Ubuntu, `alsa-lib` в Fedora). Для скачивания бинарника в текущую папку передай `sh -s -- --no-install`. Для другого имени команды передай `sh -s -- --name music-cli`.
+Доработки ECHO поддерживает [Dosllin](https://github.com/Dosllin). Код проекта распространяется по [MIT](LICENSE). У зависимостей свои лицензии, см. `THIRD-PARTY.txt` и `runtime` в сборке.
 
-### Arch Linux, Manjaro и EndeavourOS (x86_64)
-
-Скачай готовый `music-cli-<версия>-1-x86_64.pkg.tar.zst` из [GitHub Releases](https://github.com/noobsera13-hash/music-cli/releases/latest) (собирается автоматически через `arch-package.yml`, без компиляции Rust на твоём ПК):
-
-```sh
-sudo pacman -U ./music-cli-*-x86_64.pkg.tar.zst
-```
-
-### macOS (Apple Silicon и Intel)
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/noobsera13-hash/music-cli/main/install.sh | sh
-```
-
-Установщик выбирает `music-macos-arm64` или `music-macos-x86_64` и проверяет `SHA256SUMS`. HD-обложки работают в Kitty, iTerm2 и терминалах с Sixel; помощник YouTube Music автоматически ставит универсальный `yt-dlp_macos` с проверкой SHA-256.
-
-> [!NOTE]
-> Для обновления закрой плеер и запусти тот же установщик. На Windows после первой установки открой новое окно терминала; на Linux/macOS убедись, что `$HOME/.local/bin` есть в `PATH`.
-
----
-
-## Android
-
-Для **Android 8.0+** доступно нативное приложение **v0.5.0** на **Kotlin + Jetpack Compose + AndroidX Media3 (ExoPlayer)** (`com.musiccli.android`) в фирменном терминальном стиле:
-
-- **Источники:** локальная медиатека (FLAC/MP3/Opus/WebM), **YouTube Music** (с входом в аккаунт, гостевым режимом и понятной диагностикой ошибок), **Яндекс Музыка** (поиск, лайки, плейлисты, «Моя волна»), **VK Музыка** (моя музыка, плейлисты, рекомендации, поиск) и **интернет-радио**
-- **Импорт плейлистов:** YouTube, Spotify, Яндекс, Deezer, Apple Music и CSV/текст
-- **Плеер:** бейдж и карточка **«О файле»** (кодек, битрейт, частота, разрядность), синхронные тексты **LRCLIB / `.lrc`** + Zen-режим, визуализаторы и ретро-темы (**HD / ASCII / Pixel / Кассета / Спектр / Плазма**), таймер сна, выбор обложки, очередь и сохранение офлайн
-- **Безопасность и фон:** шифрование токенов через **Android Keystore (AES-GCM)**, `allowBackup="false"`, Audio Focus / Ducking / Noisy и управление с экрана блокировки
-
-Скачай `music-cli-android.apk` и `SHA256SUMS` из [GitHub Releases](https://github.com/noobsera13-hash/music-cli/releases/latest). Подробности о сборке и разрешениях — в [android/README.md](android/README.md).
-
----
-
-## Запуск в терминале
-
-```sh
-music                # восстановить прошлую папку и вкладку
-music ~/Music        # Linux / macOS — открыть конкретную папку
-music "D:\Music"     # Windows — открыть конкретную папку
-```
-
-- `F1` — **все треки** библиотеки без дублей (приоритет у копии ближе к корню).
-- `F4` — **плейлисты** по папкам; `F5` — играть всю папку с подпапками.
-- `F7` — **импорт плейлистов** из `.m3u/.m3u8`, `.csv` (Exportify/Spotify), `.txt`, `.json` и публичных ссылок Spotify (`open.spotify.com/...`) с сопоставлением по локальной библиотеке и YouTube Music.
-
-## Основные клавиши
-
-| Клавиша | Действие |
-|---|---|
-| `Space` | Пауза / Пуск |
-| `←` / `→` | Перемотка −10с / +10с |
-| `N` / `P` | Следующий / Предыдущий трек |
-| `Tab` / `F` | Вид плеера: Split → Обложка + караоке → Обложка \| текст → Чистая обложка · `Esc` назад |
-| `V` / `G` / `E` | Режим обложки (`диск` / `3d ось` / `статика` / `кассета`) · `ASCII → Pixel → HD` · Визуализатор (`Столбики` / `Вокруг` / `Осциллограф` / `Векторскоп` / `Кольцо` / `Выкл`) |
-| `<` / `>` / `0` | Скорость воспроизведения −0.1x / +0.1x / сброс 1.0x |
-| `H` / `Р` | Показать или скрыть руки в Zen-режиме |
-| `1`–`7` | Локальные / YouTube Music / Радио / Яндекс Музыка / SoundCloud / Spotify / VK Музыка |
-| `F9` / `Shift+F9` | Сохранить потоковый трек в плейлист (без скачивания) / Добавить в очередь |
-| `/` · `S` · `Z` / `R` | Поиск · Сортировка (`Shift+S` — обратная) · Перемешать (`⇄`) / Повтор (`↻`) |
-| `D` / `B` / `L` | Скачать трек с тегами (`Shift+D` обновить теги/обложку) · Лайк (ЯМ/VK) / Избранное радио · Вход в аккаунт |
-| `O` | Настройки: папка (`C`), ЦАП (`R` обновить), WASAPI (`M`), EQ, скорость/нормализация/кроссфейд, прокси, кэш, диагностика, Discord RPC |
-| `F7` / `F8` / `T` | Импорт плейлистов · Трей Windows · Прикрепить локальный текст (`.lrc` / `.txt`) |
-| `?` / `Q` | Справка / Выход |
-
----
-
-## Подробности и тонкая настройка
-
-<details>
-<summary><b>🎛️ Эквалайзер, Discord Rich Presence и локальные тексты</b></summary>
-
-- **Эквалайзер (`O → Эквалайзер`):** включи клавишей `Enter`, стрелками `←` / `→` выбирай пресет (`Flat`, `Bass Boost`, `Vocal`, `Rock`, `Electronic`, `Acoustic`) или крути полосы от −12 до +12 дБ (сохраняется в `Custom`).
-- **Discord Rich Presence (`O → Фоновое управление`):** укажи Application ID из [Discord Developer Portal](https://discord.com/developers/applications) и включи интеграцию. Показывает трек, исполнителя, альбом и таймер; на паузе очищается. По умолчанию выключено.
-- **Локальный текст (`T`):** на выделенном локальном треке или в Zen укажи путь к UTF-8 `.lrc`/`.txt` или переключись по `Tab` для вставки текста и сохрани через `F2`. Таймкоды LRC подхватываются сразу.
-
-</details>
-
-<details>
-<summary><b>⌨️ Фоновое управление, трей и конфиг хоткеев</b></summary>
-
-- **Windows:** системная медиапанель (SMTC), медиаклавиши и кнопки гарнитуры работают в фоне. В `O → Фоновое управление` можно переназначить сочетания и включить трей (`F8` скрывает/возвращает классическую консоль; в Windows Terminal меню трея активно без скрытия общего окна).
-- **Linux:** медиаклавиши работают через MPRIS2 (например, `playerctl --player=music_cli play-pause`, `next`, `previous`). При отсутствии D-Bus плеер продолжает работать штатно.
-- **macOS:** медиаклавиши в терминалах с поддержкой протокола Kitty, Discord RPC через локальный сокет.
-- **Восстановление ЦАП:** при отключении устройства плеер автоматически переключается на системный выход и сохраняет позицию локального трека.
-
-| Поле в `config.json` | По умолчанию |
-|---|---|
-| `global_hotkeys_enabled` | `true` |
-| `hotkey_play_pause` | `Ctrl+Alt+Space` |
-| `hotkey_next` | `Ctrl+Alt+Right` |
-| `hotkey_previous` | `Ctrl+Alt+Left` |
-| `tray_enabled` | `true` (Windows) |
-
-Поддерживаются модификаторы `Ctrl`, `Alt`, `Shift`, `Super` (`Win`) и клавиши `Space`, стрелки, `A`–`Z`, `0`–`9`, `F1`–`F12`, `MediaPlayPause`, `MediaNext`, `MediaPrev`.
-
-</details>
-
-<details>
-<summary><b>🧹 Кэш и удаление</b></summary>
-
-- `music --cache-info` — пути и размеры настроек, индекса, кэша текстов и скачанных треков.
-- `music --clear-cache` — очистка индекса библиотеки и кэша текстов (перед очисткой закрой другие копии плеера).
-- **Обновление из скачанного EXE.** Запусти `.\install.ps1 -LocalExe "C:\Downloads\music.exe"`. Для сверки с SHA-256 релиза добавь `-Sha256 <хеш>`.
-- **Удаление Windows.** `.\install.ps1 -Uninstall` удаляет установленную команду и сохраняет данные. `.\install.ps1 -Uninstall -PurgeData` также удаляет настройки, сессии, кэш и импортированные плейлисты.
-- **Удаление Linux / macOS:** `sh install.sh --uninstall` (добавь `--purge-data` для очистки данных).
-- **Удаление Arch:** `sudo pacman -Rns music-cli`.
-
-Локальная музыка и скачанные треки при удалении не трогаются.
-
-</details>
-
-<details>
-<summary id="сборка-из-исходников"><b>🛠️ Сборка из исходников (Linux, macOS, Termux)</b></summary>
-
-**Linux (ARM64 и другие архитектуры):**
-Нужны Rust (`cargo`), C-компилятор, `pkg-config` и заголовки ALSA:
-- Debian / Ubuntu: `sudo apt install libasound2-dev pkg-config`. Для нативного пакета установи `dpkg-dev` и запусти `sh scripts/build-deb.sh`. Пакет появится в `target/deb/`.
-- Fedora: `sudo dnf install alsa-lib-devel pkgconf-pkg-config`
-- Arch: `sudo pacman -S alsa-lib pkgconf`
-
-```sh
-cargo build --release --locked
-install -Dm755 target/release/term-player "$HOME/.local/bin/music"
-```
-
-**macOS:**
-Установи [Rust](https://rustup.rs/) и Command Line Tools:
-```sh
-xcode-select --install
-./scripts/build-macos.sh
-```
-Для кросс-сборки Intel на Apple Silicon: `CARGO_TARGET=x86_64-apple-darwin ./scripts/build-macos.sh --no-install`.
-
-**Termux (Android CLI):**
-Инструкция и скрипт `scripts/build-termux.sh` — в [docs/TERMUX.md](docs/TERMUX.md).
-
-</details>
-
----
-
-## Участники и форки сообщества
-
-- [@Semy0nBu](https://github.com/Semy0nBu) — исправления YouTube cookies, yt-dlp, ICY-радио, кликабельных вкладок, предзагрузки и фильтров F7 ([PR #21](https://github.com/noobsera13-hash/music-cli/pull/21))
-- [@voksed](https://github.com/voksed) ([Prime CD](https://github.com/voksed/prime-cd-music-player)) — протоколы VK Музыки и Яндекс Музыки, мобильные тексты, визуализаторы и импорт плейлистов
-- [@pacchetto](https://github.com/pacchetto) ([music-cli-lite](https://github.com/pacchetto/music-cli-lite)) — интеграция Spotify Premium через `librespot`
-- [@sa1f3r](https://github.com/sa1f3r) ([my-music-cli](https://github.com/sa1f3r/my-music-cli)) — Braille-осциллограф, векторскоп, кольцо и идеи по скорости/фокусу Android
-- [@tarilka0gg](https://github.com/tarilka0gg) ([mcli](https://github.com/tarilka0gg/mcli)) — передача обложек в MPRIS (`mpris:artUrl`) и оптимизации
-- [@Pe4enka41](https://github.com/Pe4enka41), [@ivluk4](https://github.com/ivluk4), [@sujoke](https://github.com/sujoke), [@kopop2000](https://github.com/kopop2000), [@uncelsem](https://github.com/uncelsem) — наблюдатель библиотеки, Discover SoundCloud, нормализация, диагностика yt-dlp и упаковка
-- [@obezglavlen](https://github.com/obezglavlen) — поддержка macOS ([PR #12](https://github.com/noobsera13-hash/music-cli/pull/12))
-- [@mijock](https://github.com/mijock) — обработка HTTP 403 при старте YouTube-потока ([PR #15](https://github.com/noobsera13-hash/music-cli/pull/15))
-- [@vrtxm](https://github.com/vrtxm) и [@scitchy](https://github.com/scitchy) — форки Яндекс Музыки и SoundCloud (Rotor, кэш, лента)
-- [@xwemi1136-netizen](https://github.com/xwemi1136-netizen) — профиль быстрой сборки для Termux без LTO
-- [@Namilsk](https://github.com/Namilsk) — помощь с пакетом Arch Linux ([PR #1](https://github.com/noobsera13-hash/music-cli/pull/1))
-
-Спасибо всем участникам и сообществу Telegram за тестирование, багрепорты и идеи для новых платформ!
-
----
-
-<p align="center">
-  <sub>Сделано на Rust · Распространяется под лицензией <a href="LICENSE">MIT</a></sub>
-</p>
+[Полное руководство](docs/manual.md) · [Выпуски](https://github.com/Dosllin/Yandex-terminal/releases) · [Исходники](https://github.com/Dosllin/Yandex-terminal)

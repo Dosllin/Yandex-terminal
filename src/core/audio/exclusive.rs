@@ -1,29 +1,18 @@
 use crate::core::audio::PcmBlock;
-use crate::core::audio::eq::OutputDsp;
 use crate::core::audio::shared::OutputSharedState;
 use crate::core::types::{OutputFormatInfo, OutputMode};
-use crossbeam_channel::{Receiver, bounded};
+use crossbeam_channel::bounded;
 use ringbuf::traits::{Consumer, Producer};
 use ringbuf::{HeapCons, HeapProd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 use wasapi::{DeviceEnumerator, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};
-
-struct ComApartment;
-
-impl Drop for ComApartment {
-    fn drop(&mut self) {
-        wasapi::deinitialize();
-    }
-}
 
 pub struct ExclusiveOutput {
     stop_flag: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
     info: OutputFormatInfo,
-    errors: Receiver<String>,
 }
 
 impl ExclusiveOutput {
@@ -37,33 +26,21 @@ impl ExclusiveOutput {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_bg = stop_flag.clone();
         let (init_tx, init_rx) = bounded::<Result<OutputFormatInfo, String>>(1);
-        let (error_tx, errors) = bounded(1);
 
         let handle = std::thread::Builder::new()
             .name("wasapi-exclusive".into())
             .spawn(move || {
-                if let Err(error) = initialize_mta().ok() {
-                    let _ = init_tx.send(Err(format!("WASAPI COM: {error}")));
-                    return;
-                }
-                let _com = ComApartment;
+                let _ = initialize_mta();
 
                 let setup = (|| -> Result<_, String> {
                     let device = find_wasapi_device(target_name.as_deref())?;
-                    let default_endpoint = if target_name.is_none() {
-                        Some(
-                            device
-                                .get_id()
-                                .map_err(|e| format!("WASAPI endpoint: {e}"))?,
-                        )
-                    } else {
-                        None
-                    };
                     let dev_name = device
                         .get_friendlyname()
                         .unwrap_or_else(|_| "WASAPI Exclusive".to_string());
 
-                    let mut audio_client = device.get_iaudioclient().map_err(exclusive_error)?;
+                    let mut audio_client = device
+                        .get_iaudioclient()
+                        .map_err(|e| format!("WASAPI IAudioClient: {e}"))?;
 
                     let candidates = [
                         WaveFormat::new(32, 24, SampleType::Int, 48_000, 2, None),
@@ -75,23 +52,14 @@ impl ExclusiveOutput {
 
                     let mut chosen: Option<WaveFormat> = None;
                     for fmt in candidates {
-                        match audio_client.is_supported_exclusive_with_quirks(&fmt) {
-                            Ok(supported) => {
-                                chosen = Some(supported);
-                                break;
-                            }
-                            Err(error)
-                                if matches!(
-                                    exclusive_category(&error),
-                                    "Формат WASAPI Exclusive не поддерживается"
-                                        | "Не удалось открыть WASAPI Exclusive"
-                                ) => {}
-                            Err(error) => return Err(exclusive_error(error)),
+                        if let Ok(supported) = audio_client.is_supported_exclusive_with_quirks(&fmt)
+                        {
+                            chosen = Some(supported);
+                            break;
                         }
                     }
                     let wave_fmt = chosen.ok_or_else(|| {
-                        "Формат WASAPI Exclusive не поддерживается. Нажми O для выбора выхода"
-                            .to_string()
+                        "Устройство не поддерживает WASAPI Exclusive (или занято)".to_string()
                     })?;
 
                     let sample_rate = wave_fmt.get_samplespersec();
@@ -107,7 +75,7 @@ impl ExclusiveOutput {
                     let mode = StreamMode::EventsExclusive { period_hns: period };
                     audio_client
                         .initialize_client(&wave_fmt, Direction::Render, mode, None)
-                        .map_err(exclusive_error)?;
+                        .map_err(|e| format!("Exclusive занят или недоступен: {e}"))?;
 
                     let h_event = audio_client
                         .set_get_eventhandle()
@@ -120,7 +88,9 @@ impl ExclusiveOutput {
                         .map_err(|e| format!("WASAPI buffer count: {e}"))?
                         as usize;
 
-                    audio_client.start_stream().map_err(exclusive_error)?;
+                    audio_client
+                        .start_stream()
+                        .map_err(|e| format!("WASAPI start_stream: {e}"))?;
 
                     let info = OutputFormatInfo {
                         device_name: dev_name,
@@ -139,7 +109,6 @@ impl ExclusiveOutput {
                         channels,
                         bits,
                         is_float,
-                        default_endpoint,
                     ))
                 })();
 
@@ -153,7 +122,6 @@ impl ExclusiveOutput {
                     channels,
                     bits,
                     is_float,
-                    default_endpoint,
                 ) = match setup {
                     Ok(v) => v,
                     Err(e) => {
@@ -168,39 +136,14 @@ impl ExclusiveOutput {
                 let mut analysis_prod = analysis_prod;
                 let mut current_block: Option<PcmBlock> = None;
                 let mut block_idx = 0usize;
-                let mut dsp = OutputDsp::new(sample_rate);
+                let mut smoothed_gain = 0.0f32;
+                let ramp_step = 1.0 / ((sample_rate as f32 * 0.008).max(1.0));
                 let frame_bytes = (bits as usize / 8) * channels as usize;
                 let mut raw_buf = vec![0u8; buffer_frames * frame_bytes];
-                let mut last_default_check = Instant::now();
-                let mut last_render = Instant::now();
 
                 while !stop_bg.load(Ordering::Relaxed) {
-                    if let Some(endpoint) = &default_endpoint
-                        && last_default_check.elapsed() >= Duration::from_secs(1)
-                    {
-                        last_default_check = Instant::now();
-                        match find_wasapi_device(None)
-                            .and_then(|device| device.get_id().map_err(|e| e.to_string()))
-                        {
-                            Ok(current) if current == *endpoint => {}
-                            Ok(_) => {
-                                let _ = error_tx.try_send("Системный аудиовыход изменился".into());
-                                break;
-                            }
-                            Err(error) => {
-                                let _ = error_tx.try_send(error);
-                                break;
-                            }
-                        }
-                    }
-                    if let Err(error) = h_event.wait_for_event(100) {
-                        if matches!(error, wasapi::WasapiError::EventTimeout)
-                            && last_render.elapsed() < Duration::from_secs(1)
-                        {
-                            continue;
-                        }
-                        let _ = error_tx.try_send(format!("WASAPI Exclusive: {error}"));
-                        break;
+                    if h_event.wait_for_event(100).is_err() {
+                        continue;
                     }
                     if stop_bg.load(Ordering::Relaxed) {
                         break;
@@ -213,7 +156,8 @@ impl ExclusiveOutput {
                             &shared,
                             &mut current_block,
                             &mut block_idx,
-                            &mut dsp,
+                            &mut smoothed_gain,
+                            ramp_step,
                         );
                         let off = f * frame_bytes;
                         if is_float && bits == 32 {
@@ -241,11 +185,7 @@ impl ExclusiveOutput {
                             }
                         }
                     }
-                    if let Err(error) = render_client.write_to_device(&raw_buf, None) {
-                        let _ = error_tx.try_send(format!("WASAPI Exclusive: {error}"));
-                        break;
-                    }
-                    last_render = Instant::now();
+                    let _ = render_client.write_to_device(&raw_buf, None);
                 }
 
                 let _ = audio_client.stop_stream();
@@ -257,7 +197,6 @@ impl ExclusiveOutput {
                 stop_flag,
                 handle: Some(handle),
                 info,
-                errors,
             }),
             Ok(Err(e)) => {
                 let _ = handle.join();
@@ -273,10 +212,6 @@ impl ExclusiveOutput {
     pub fn info(&self) -> &OutputFormatInfo {
         &self.info
     }
-
-    pub(super) fn take_failure(&self) -> Option<String> {
-        self.errors.try_recv().ok()
-    }
 }
 
 impl Drop for ExclusiveOutput {
@@ -286,31 +221,6 @@ impl Drop for ExclusiveOutput {
             let _ = h.join();
         }
     }
-}
-
-fn exclusive_category(error: &wasapi::WasapiError) -> &'static str {
-    match error {
-        wasapi::WasapiError::DeviceNotFound(_) => "Аудиоустройство отключено",
-        wasapi::WasapiError::UnsupportedFormat | wasapi::WasapiError::UnsupportedSubformat(_) => {
-            "Формат WASAPI Exclusive не поддерживается"
-        }
-        wasapi::WasapiError::Windows(error) => match error.code().0 as u32 {
-            0x8889000A => "Режим WASAPI Exclusive занят",
-            0x8889000E => "Режим WASAPI Exclusive запрещён настройками устройства",
-            0x88890004 | 0x88890026 => "Аудиоустройство отключено",
-            0x88890008 => "Формат WASAPI Exclusive не поддерживается",
-            0x80070005 => "Доступ к аудиоустройству запрещён",
-            _ => "Не удалось открыть WASAPI Exclusive",
-        },
-        _ => "Не удалось открыть WASAPI Exclusive",
-    }
-}
-
-fn exclusive_error(error: wasapi::WasapiError) -> String {
-    format!(
-        "{}. Нажми O для выбора выхода · {error}",
-        exclusive_category(&error)
-    )
 }
 
 fn find_wasapi_device(name: Option<&str>) -> Result<wasapi::Device, String> {
@@ -325,13 +235,11 @@ fn find_wasapi_device(name: Option<&str>) -> Result<wasapi::Device, String> {
         return (0..count)
             .filter_map(|index| collection.get_device_at_index(index).ok())
             .find(|dev| dev.get_friendlyname().ok().as_deref() == Some(target))
-            .ok_or_else(|| {
-                format!("Аудиоустройство «{target}» отключено. Нажми O для выбора выхода")
-            });
+            .ok_or_else(|| format!("Аудиоустройство «{target}» не найдено"));
     }
     enumerator
         .get_default_device(Direction::Render)
-        .map_err(exclusive_error)
+        .map_err(|e| format!("WASAPI default device: {e}"))
 }
 
 #[inline]
@@ -341,13 +249,22 @@ fn pull_stereo_frame(
     shared: &OutputSharedState,
     current_block: &mut Option<PcmBlock>,
     block_idx: &mut usize,
-    dsp: &mut OutputDsp,
+    smoothed_gain: &mut f32,
+    ramp_step: f32,
 ) -> (f32, f32) {
     let active_gen = shared.active_generation.load(Ordering::Acquire);
     let paused = shared.paused.load(Ordering::Acquire);
     let target_gain = if paused { 0.0 } else { shared.target_gain() };
 
-    if dsp.ramp_to(target_gain) && paused {
+    if (*smoothed_gain - target_gain).abs() <= ramp_step {
+        *smoothed_gain = target_gain;
+    } else if *smoothed_gain < target_gain {
+        *smoothed_gain += ramp_step;
+    } else {
+        *smoothed_gain -= ramp_step;
+    }
+
+    if paused && *smoothed_gain <= 0.0001 {
         return (0.0, 0.0);
     }
 
@@ -391,11 +308,9 @@ fn pull_stereo_frame(
         let (l, r) = (b.samples[idx], b.samples[idx + 1]);
         *block_idx += 1;
         let _ = analysis_prod.try_push((l, r));
-        dsp.process(
-            (l, r),
-            shared.eq_gains.load(Ordering::Relaxed),
-            b.generation,
-            b.track_id,
+        (
+            (l * *smoothed_gain).clamp(-1.0, 1.0),
+            (r * *smoothed_gain).clamp(-1.0, 1.0),
         )
     } else {
         (0.0, 0.0)
@@ -420,15 +335,14 @@ mod tests {
                 valid_frames: BLOCK_FRAMES,
                 ..PcmBlock::default()
             };
-            for (index, stereo) in block.samples.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+            for (index, stereo) in block.samples.chunks_exact_mut(2).enumerate() {
                 let phase = (start + index) as f32 * std::f32::consts::TAU / 48.0;
                 let sample = 0.02 * phase.sin();
                 stereo.copy_from_slice(&[sample, sample]);
             }
             assert!(output.try_push(block).is_ok());
         }
-        let (mut block, mut index) = (None, 0);
-        let mut dsp = OutputDsp::new(48_000);
+        let (mut block, mut index, mut gain) = (None, 0, 0.0);
         let mut loudest: f32 = 0.0;
         for _ in 0..FFT_SIZE {
             let (left, _) = pull_stereo_frame(
@@ -437,7 +351,8 @@ mod tests {
                 &shared,
                 &mut block,
                 &mut index,
-                &mut dsp,
+                &mut gain,
+                1.0,
             );
             loudest = loudest.max(left.abs());
         }

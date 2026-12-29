@@ -47,7 +47,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, area: Rect) {
     draw_zen_transport(frame, app, chunks[3]);
 }
 
-fn draw_cover_and_lyrics(frame: &mut Frame, app: &mut App, area: Rect) {
+pub(super) fn draw_cover_and_lyrics(frame: &mut Frame, app: &mut App, area: Rect) {
     let lyric_h = if area.height >= 24 { 5 } else { 3 };
     let chunks = Layout::default()
         .direction(Direction::Vertical)
@@ -62,7 +62,7 @@ fn draw_cover_and_lyrics(frame: &mut Frame, app: &mut App, area: Rect) {
     draw_karaoke_block(frame, app, chunks[2], lyric_h as usize);
 }
 
-fn draw_centered_cover(frame: &mut Frame, app: &mut App, area: Rect) {
+pub(super) fn draw_centered_cover(frame: &mut Frame, app: &mut App, area: Rect) {
     let mut layout = cover_pane::layout_for(app, area);
     if !app.zen_hands || !app.view_mode.is_centered_zen() || layout.cover.is_empty() {
         cover_pane::draw_layout(frame, app, layout);
@@ -152,7 +152,7 @@ fn draw_centered_cover(frame: &mut Frame, app: &mut App, area: Rect) {
                 frame.buffer_mut(),
                 rect,
                 image,
-                app.requested_palette() == GlyphPalette::Ascii,
+                app.config.glyph_palette == GlyphPalette::Ascii,
             );
         }
     }
@@ -363,7 +363,7 @@ fn accent_color(app: &App) -> Color {
 }
 
 /// Renders the active lyric line with per-word karaoke highlighting interpolated across the line's duration.
-fn build_active_word_line(
+pub(super) fn build_active_word_line(
     lines: &[LyricLine],
     active_idx: usize,
     pos_ms: u64,
@@ -498,7 +498,7 @@ fn draw_karaoke_block(frame: &mut Frame, app: &App, area: Rect, max_lines: usize
 }
 
 /// Centered 3-line focus view (prev / ACTIVE with word highlight / next) with breathing space.
-fn draw_side_focused_lyrics(frame: &mut Frame, app: &App, area: Rect) {
+pub(super) fn draw_side_focused_lyrics(frame: &mut Frame, app: &App, area: Rect) {
     let pos_ms = app.snapshot.position_ms;
     let accent = accent_color(app);
     let dim_prev_next = Style::default().fg(Color::Rgb(105, 114, 130));
@@ -590,7 +590,7 @@ fn draw_side_focused_lyrics(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_zen_transport(frame: &mut Frame, app: &mut App, area: Rect) {
-    let icons = ControlIcons::for_set(app.icon_set());
+    let icons = ControlIcons::for_set(app.config.icon_set);
     let icon = if app.snapshot.state == TransportState::Playing {
         icons.play
     } else {
@@ -604,7 +604,7 @@ fn draw_zen_transport(frame: &mut Frame, app: &mut App, area: Rect) {
     let dur_ms = app.snapshot.duration_ms.unwrap_or(0);
     let time_str = format!(" {} / {}  ", format_time_ms(pos_ms), format_time_ms(dur_ms));
 
-    let aux_w = aux_controls_width(&icons) + 2;
+    let aux_w = aux_controls_width(&icons) + if area.width >= 70 { 13 } else { 2 };
     let aux_w = if area.width >= aux_w + 22 { aux_w } else { 0 };
     let remaining_w = area.width - aux_w;
     let left_w = cells(&track_label).min(remaining_w / 2);
@@ -621,6 +621,7 @@ fn draw_zen_transport(frame: &mut Frame, app: &mut App, area: Rect) {
         .split(area);
 
     app.hitboxes.add(cols[1], HitAction::Progress);
+    app.hitboxes.add(cols[0], HitAction::Artist(true));
 
     frame.render_widget(
         Paragraph::new(fit_cells(&track_label, cols[0].width)).style(
@@ -639,18 +640,16 @@ fn draw_zen_transport(frame: &mut Frame, app: &mut App, area: Rect) {
             0.0
         };
         let knob = ((bar_w.saturating_sub(1)) as f64 * ratio).round() as usize;
+        let (filled, rest) = app.peak_sections(bar_w, knob, true);
         let line = Line::from(vec![
-            Span::styled("━".repeat(knob), Style::default().fg(Color::White)),
+            Span::styled(filled, Style::default().fg(Color::White)),
             Span::styled(
                 "●",
                 Style::default()
                     .fg(Color::Cyan)
                     .add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                "─".repeat(bar_w.saturating_sub(knob + 1)),
-                Style::default().fg(Color::Rgb(55, 62, 76)),
-            ),
+            Span::styled(rest, Style::default().fg(Color::Rgb(55, 62, 76))),
         ]);
         frame.render_widget(Paragraph::new(line), cols[1]);
     }
